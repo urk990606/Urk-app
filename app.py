@@ -1,410 +1,239 @@
 import streamlit as st
-import pandas as pd
 import requests
+import pandas as pd
+import numpy as np
 import plotly.graph_objects as go
 from datetime import datetime, timezone
 import time
-import html
+import io
+import wave
+import math
 
-# ============================================================
-# EMA 3/8 LONG/SHORT PAPER TRADING APP - Binance public BTCUSDT data
-# Paper trading only. No broker orders are placed.
-# ===============================================================
-st.set_page_config(page_title="EMA 3/8 Long Short Paper Trader", layout="wide")
+st.set_page_config(page_title="BTC Live Paper Trading", page_icon="📈", layout="wide")
+st.title("📈 BTCUSDT Live Paper Trading")
+st.caption("Paper trading only — no real orders. Public BTCUSDT data from Binance market-data endpoint.")
 
-BINANCE_URL = "https://data-api.binance.vision/api/v3/klines"
-SYMBOL = "BTCUSDT"
-TIMEFRAMES = {"1 minute": "1m", "3 minutes": "3m", "5 minutes": "5m", "15 minutes": "15m"}
+API = "https://data-api.binance.vision/api/v3/klines"
+PRICE_API = "https://data-api.binance.vision/api/v3/ticker/price"
+TF_OPTIONS = {"1 minute": "1min", "3 minutes": "3min", "5 minutes": "5min", "15 minutes": "15min"}
 
-st.title("₿ BTCUSDT – EMA 3 / EMA 8 Paper Trading")
-st.caption("Live public Binance data • Paper trading only • Not financial advice")
-
-# ---- Session state ----
-defaults = {
-    "logged_in": False,
-    "bot_running": False,
-    "position": None,
-    "trade_log": [],
-    "cash_usdt": 10000.0,
-    "last_signal_candle": None,
-    "last_trail_candle": None,
-    "active_interval": "1m",
-    "sound_event": None,
-    "last_exit_message": "",
-}
-for key, value in defaults.items():
-    if key not in st.session_state:
-        st.session_state[key] = value
-
-# ---- Simple optional app lock ----
-with st.sidebar:
-    st.header("Settings")
-    password = st.text_input("App password", type="password", help="Default password: 123")
-    if not st.session_state.logged_in:
-        if st.button("Unlock app", use_container_width=True):
-            if password == "123":
-                st.session_state.logged_in = True
-                st.rerun()
-            else:
-                st.error("Wrong password")
-    else:
-        st.success("App unlocked")
-        if st.button("Lock app", use_container_width=True):
-            st.session_state.logged_in = False
-            st.session_state.bot_running = False
-            st.rerun()
-
-if not st.session_state.logged_in:
-    st.info("Sidebar లో password `123` ఇచ్చి Unlock app నొక్కండి.")
-    st.stop()
-
-with st.sidebar:
-    st.divider()
-    interval_label = st.selectbox("Chart timeframe", list(TIMEFRAMES.keys()),
-                                  index=list(TIMEFRAMES.values()).index(st.session_state.active_interval))
-    selected_interval = TIMEFRAMES[interval_label]
-    risk_reward = st.selectbox("Target risk : reward", ["1:1", "1:1.5", "1:2", "1:3"], index=2)
-    rr_value = float(risk_reward.split(":")[1])
-    qty_btc = st.number_input("Paper quantity (BTC)", min_value=0.0001, max_value=1.0,
-                              value=0.001, step=0.0001, format="%.4f")
-    refresh_seconds = st.slider("Refresh interval (seconds)", 2, 15, 3)
-    st.caption("BUY: EMA3 crosses above EMA8 • SELL/SHORT: EMA3 crosses below EMA8 (completed candles).")
-    st.caption("Long SL: previous candle low • Short SL: previous candle high.")
-    st.caption("Long TSL: previous candle low (up only) • Short TSL: previous candle high (down only).")
-
-if st.session_state.bot_running and selected_interval != st.session_state.active_interval:
-    st.warning("Bot running లో timeframe మార్చలేరు. ముందుగా Stop Bot నొక్కండి.")
-    selected_interval = st.session_state.active_interval
-
-# ---- Data ----
-@st.cache_data(ttl=2, show_spinner=False)
-def fetch_candles(interval: str, limit: int = 300):
-    params = {"symbol": SYMBOL, "interval": interval, "limit": limit}
-    response = requests.get(BINANCE_URL, params=params, timeout=12)
-    response.raise_for_status()
-    raw = response.json()
-    if not isinstance(raw, list) or len(raw) < 30:
-        raise ValueError("Binance returned insufficient candle data")
-    columns = ["open_time", "open", "high", "low", "close", "volume",
-               "close_time", "quote_volume", "trades", "taker_buy_base",
-               "taker_buy_quote", "ignore"]
-    df = pd.DataFrame(raw, columns=columns)
-    for col in ["open", "high", "low", "close", "volume"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
+def get_1m_data(limit=1000):
+    r = requests.get(API, params={"symbol":"BTCUSDT", "interval":"1m", "limit":limit}, timeout=12)
+    r.raise_for_status()
+    raw = r.json()
+    cols = ["open_time","open","high","low","close","volume","close_time","quote_volume",
+            "trades","taker_base","taker_quote","ignore"]
+    df = pd.DataFrame(raw, columns=cols)
+    for c in ["open","high","low","close","volume"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
     df["open_time"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
     df["close_time"] = pd.to_datetime(df["close_time"], unit="ms", utc=True)
-    df = df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
-    df["ema9"] = df["close"].ewm(span=3, adjust=False).mean()
-    df["ema21"] = df["close"].ewm(span=8, adjust=False).mean()
-    return df
+    df = df.set_index("open_time").sort_index()
+    return df[["open","high","low","close","volume","close_time"]]
+
+def resample_data(df, minutes):
+    rule = f"{minutes}min"
+    out = df.resample(rule, origin="epoch").agg({
+        "open":"first", "high":"max", "low":"min", "close":"last",
+        "volume":"sum", "close_time":"last"
+    }).dropna()
+    return out
+
+def add_indicators(df):
+    d = df.copy()
+    d["ema9"] = d["close"].ewm(span=9, adjust=False).mean()
+    delta = d["close"].diff()
+    gains = delta.clip(lower=0)
+    losses = -delta.clip(upper=0)
+    avg_gain = gains.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    avg_loss = losses.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    d["rsi"] = 100 - (100/(1+rs))
+    d.loc[(avg_loss == 0) & (avg_gain > 0), "rsi"] = 100
+    d.loc[(avg_gain == 0) & (avg_loss > 0), "rsi"] = 0
+    return d
+
+def make_beep(freq=880, dur=0.22):
+    sr = 22050
+    n = int(sr*dur)
+    samples = bytearray()
+    for i in range(n):
+        v = int(12000 * math.sin(2*math.pi*freq*i/sr))
+        samples += int(v).to_bytes(2, byteorder="little", signed=True)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+        w.writeframes(samples)
+    return buf.getvalue()
+
+def beep():
+    st.audio(make_beep(), format="audio/wav", autoplay=True)
+
+if "position" not in st.session_state:
+    st.session_state.position = None
+if "trigger" not in st.session_state:
+    st.session_state.trigger = None
+if "trades" not in st.session_state:
+    st.session_state.trades = []
+if "last_entry_beep" not in st.session_state:
+    st.session_state.last_entry_beep = False
+if "last_exit_beep" not in st.session_state:
+    st.session_state.last_exit_beep = False
+
+tf_label = st.selectbox("Chart timeframe", list(TF_OPTIONS.keys()), index=1)
+minutes = int(TF_OPTIONS[tf_label].replace("min",""))
+refresh_seconds = st.select_slider("Refresh interval (seconds)", options=[2,3,5,10], value=3)
+st.caption("Signal is evaluated using the most recently completed selected-timeframe candle. Entry trigger is its high.")
 
 try:
-    df = fetch_candles(selected_interval)
-except Exception as exc:
-    st.error(f"Market data load కాలేదు: {exc}")
-    st.info("Internet connection లేదా Binance API అందుబాటులో ఉందో చూడండి.")
-    st.stop()
+    df1 = get_1m_data(1000)
+    price_data = requests.get(PRICE_API, params={"symbol":"BTCUSDT"}, timeout=10)
+    price_data.raise_for_status()
+    live_price = float(price_data.json()["price"])
+    now_utc = pd.Timestamp.now(tz="UTC")
 
-if len(df) < 25:
-    st.error("EMA calculation కోసం candle data సరిపోలేదు.")
-    st.stop()
+    # Drop current, still-forming 1m candle for trail calculations.
+    closed_1m = df1[df1["close_time"] < now_utc]
+    tf_data = resample_data(df1, minutes)
+    # Exclude any selected-timeframe candle whose close_time is in the future.
+    closed_tf = tf_data[tf_data["close_time"] < now_utc]
+    indicators = add_indicators(closed_tf)
+    if len(indicators) < 20 or len(closed_1m) < 2:
+        st.warning("Indicator data is warming up. Refresh in a moment.")
+        st.stop()
 
-# Binance returns the currently forming candle as the last row.
-# All strategy signals use completed candles only.
-closed = df.iloc[:-1].copy()
-live = df.iloc[-1]
-if len(closed) < 23:
-    st.error("Completed candles సరిపోలేదు.")
-    st.stop()
+    signal_candle = indicators.iloc[-1]
+    signal_time = indicators.index[-1]
+    is_green = signal_candle["close"] > signal_candle["open"]
+    setup_ok = (signal_candle["close"] > signal_candle["ema9"]) and (signal_candle["rsi"] > 50) and is_green
 
-# ---- Sound helper ----
-def play_sound(kind: str):
-    tones = {
-        "buy": (880, 0.18),
-        "exit": (520, 0.22),
-        "target": (1040, 0.35),
-        "stop": (260, 0.35),
-    }
-    freq, duration = tones.get(kind, (600, 0.2))
-    # Browser autoplay policies may block automatic playback on some phones.
-    audio_html = f"""
-    <audio autoplay>
-      <source src="data:audio/wav;base64,{make_tone_base64(freq, duration)}" type="audio/wav">
-    </audio>
-    """
-    st.markdown(audio_html, unsafe_allow_html=True)
-
-def make_tone_base64(freq, duration):
-    # Small WAV tone generated without external audio dependencies.
-    import math, struct, wave, io, base64
-    sample_rate = 22050
-    count = int(sample_rate * duration)
-    buffer = io.BytesIO()
-    with wave.open(buffer, "wb") as wav:
-        wav.setnchannels(1)
-        wav.setsampwidth(2)
-        wav.setframerate(sample_rate)
-        frames = bytearray()
-        for i in range(count):
-            envelope = min(1.0, i / 300, (count - i) / 500)
-            sample = int(9000 * envelope * math.sin(2 * math.pi * freq * i / sample_rate))
-            frames.extend(struct.pack("<h", sample))
-        wav.writeframes(bytes(frames))
-    return base64.b64encode(buffer.getvalue()).decode("ascii")
-
-# ---- Position handling ----
-def close_position(exit_price: float, reason: str):
-    pos = st.session_state.position
-    if not isinstance(pos, dict):
-        return
-
-    entry = float(pos.get("entry", exit_price))
-    qty = float(pos.get("qty", qty_btc))
-    side = pos.get("side", "BUY")
-
-    if side == "SHORT":
-        pnl = (entry - float(exit_price)) * qty
-        # Entry notional was reserved on opening; return it plus short P&L.
-        st.session_state.cash_usdt += (entry * qty) + pnl
-        log_side = "BUY TO COVER"
-    else:
-        pnl = (float(exit_price) - entry) * qty
-        st.session_state.cash_usdt += float(exit_price) * qty
-        log_side = "SELL"
-
-    st.session_state.trade_log.insert(0, {
-        "Time (UTC)": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-        "Side": log_side,
-        "Reason": reason,
-        "Entry": entry,
-        "Exit": float(exit_price),
-        "Qty BTC": qty,
-        "P&L USDT": pnl,
-    })
-    st.session_state.position = None
-    st.session_state.last_exit_message = f"{side} {reason} | P&L: {pnl:+.4f} USDT"
-    st.session_state.sound_event = (
-        "target" if reason == "TARGET"
-        else "stop" if reason in ("SL", "TSL")
-        else "exit"
-    )
-
-
-def process_strategy():
-    # Signals are evaluated only after a candle has fully closed.
-    latest_closed = closed.iloc[-1]
-    previous_closed = closed.iloc[-2]
-    candle_key = str(latest_closed["open_time"])
-    pos = st.session_state.position
-
-    if isinstance(pos, dict):
-        side = pos.get("side", "BUY")
-
-        # Trail once per newly completed candle:
-        # Long stop can only rise; short stop can only fall.
-        if st.session_state.last_trail_candle != candle_key:
-            old_stop = float(pos.get("stop", pos.get("initial_sl", 0)))
-            if side == "SHORT":
-                candidate = float(latest_closed["high"])
-                new_stop = min(old_stop, candidate)
-            else:
-                candidate = float(latest_closed["low"])
-                new_stop = max(old_stop, candidate)
-
-            pos["stop"] = new_stop
-            st.session_state.position = pos
-            st.session_state.last_trail_candle = candle_key
-
-        stop_price = float(pos.get("stop", pos.get("initial_sl", 0)))
-        target_price = float(pos.get("target", 0))
-        live_low = float(live["low"])
-        live_high = float(live["high"])
-        initial_sl = float(pos.get("initial_sl", stop_price))
-
-        # If stop and target both trade in the same candle, assume stop first.
-        if side == "SHORT":
-            if live_high >= stop_price:
-                close_position(stop_price, "TSL" if stop_price < initial_sl else "SL")
-            elif live_low <= target_price:
-                close_position(target_price, "TARGET")
+    # Track the current setup from the last closed timeframe candle.
+    setup_key = str(signal_time)
+    if st.session_state.position is None:
+        if setup_ok:
+            if st.session_state.trigger is None or st.session_state.trigger.get("key") != setup_key:
+                st.session_state.trigger = {"key": setup_key, "high": float(signal_candle["high"]),
+                                           "low": float(signal_candle["low"]), "time": signal_time}
         else:
-            if live_low <= stop_price:
-                close_position(stop_price, "TSL" if stop_price > initial_sl else "SL")
-            elif live_high >= target_price:
-                close_position(target_price, "TARGET")
-        return
+            # Only clear if the latest closed candle no longer meets the setup.
+            st.session_state.trigger = None
 
-    # Avoid entering immediately on an old signal when the bot is started.
-    if not st.session_state.bot_running or st.session_state.last_signal_candle == candle_key:
-        return
+    # Entry on price crossing above the setup candle high.
+    if st.session_state.position is None and st.session_state.trigger is not None:
+        trigger_high = st.session_state.trigger["high"]
+        if live_price > trigger_high:
+            st.session_state.position = {
+                "entry": live_price, "entry_time": now_utc,
+                "entry_1m_open": closed_1m.index[-1],
+                "tsl": None, "setup_high": trigger_high, "tf": minutes
+            }
+            st.session_state.trigger = None
+            beep()
+            st.session_state.last_entry_beep = True
 
-    st.session_state.last_signal_candle = candle_key
+    # Update TSL only from completed 1-minute candles that finish after entry.
+    pos = st.session_state.position
+    exit_now = False
+    if pos is not None:
+        trail_candidates = closed_1m[closed_1m.index > pos["entry_1m_open"]]
+        if len(trail_candidates):
+            last_1m = trail_candidates.iloc[-1]
+            new_tsl = float(last_1m["low"])
+            if pos["tsl"] is None:
+                pos["tsl"] = new_tsl
+            else:
+                pos["tsl"] = max(float(pos["tsl"]), new_tsl)
+        if pos["tsl"] is not None and live_price <= pos["tsl"]:
+            exit_now = True
+            exit_price = live_price
+            pnl = exit_price - float(pos["entry"])
+            st.session_state.trades.append({
+                "Entry time": str(pos["entry_time"]),
+                "Exit time": str(now_utc),
+                "Entry": float(pos["entry"]),
+                "Exit": float(exit_price),
+                "TSL": float(pos["tsl"]),
+                "P&L (USDT)": float(pnl),
+                "TF (min)": int(pos["tf"])
+            })
+            st.session_state.position = None
+            st.session_state.trigger = None
+            beep()
+            st.session_state.last_exit_beep = True
 
-    ema3_prev = float(previous_closed["ema9"])
-    ema8_prev = float(previous_closed["ema21"])
-    ema3_now = float(latest_closed["ema9"])
-    ema8_now = float(latest_closed["ema21"])
-    close_now = float(latest_closed["close"])
-    previous_low = float(previous_closed["low"])
-    previous_high = float(previous_closed["high"])
+    # Status metrics
+    c1,c2,c3,c4 = st.columns(4)
+    c1.metric("BTCUSDT live price", f"${live_price:,.2f}")
+    c2.metric("9 EMA", f"${signal_candle['ema9']:,.2f}")
+    c3.metric("RSI (14)", f"{signal_candle['rsi']:.2f}")
+    c4.metric(f"{minutes}-min candle", "GREEN" if is_green else "RED")
 
-    crossed_up = ema3_prev <= ema8_prev and ema3_now > ema8_now
-    crossed_down = ema3_prev >= ema8_prev and ema3_now < ema8_now
+    st.subheader("Signal conditions (last completed candle)")
+    st.write("Price close above EMA9:", "✅" if signal_candle["close"] > signal_candle["ema9"] else "❌")
+    st.write("RSI above 50:", "✅" if signal_candle["rsi"] > 50 else "❌")
+    st.write("Green candle:", "✅" if is_green else "❌")
+    st.write("Setup ready:", "🟢" if setup_ok else "⚪")
+    if st.session_state.trigger:
+        st.info(f"Breakout watch: candle high ${st.session_state.trigger['high']:,.2f} — enter on price crossing above this level.")
+    elif st.session_state.position is None:
+        st.caption("No active breakout setup currently.")
 
-    # LONG: EMA3 crosses above EMA8; crossover candle closes above both.
-    if crossed_up and close_now > ema3_now and close_now > ema8_now:
-        side = "BUY"
-        entry = close_now
-        initial_sl = previous_low
-        risk = entry - initial_sl
-        target = entry + (risk * rr_value)
+    if st.session_state.position:
+        pos = st.session_state.position
+        m1,m2,m3 = st.columns(3)
+        m1.metric("Paper entry", f"${pos['entry']:,.2f}")
+        m2.metric("Trailing SL (1-min)", "Waiting for next completed 1-min candle" if pos["tsl"] is None else f"${pos['tsl']:,.2f}")
+        m3.metric("Unrealized P&L", f"${live_price-pos['entry']:,.2f}")
+        if st.button("Manual Paper Exit", type="primary"):
+            exit_price = live_price
+            pnl = exit_price - float(pos["entry"])
+            st.session_state.trades.append({
+                "Entry time": str(pos["entry_time"]),
+                "Exit time": str(now_utc),
+                "Entry": float(pos["entry"]),
+                "Exit": float(exit_price),
+                "TSL": float(pos["tsl"]) if pos["tsl"] is not None else np.nan,
+                "P&L (USDT)": float(pnl),
+                "TF (min)": int(pos["tf"]),
+                "Exit reason": "Manual"
+            })
+            st.session_state.position = None
+            st.session_state.trigger = None
+            beep()
+            st.rerun()
 
-    # SHORT: EMA3 crosses below EMA8; crossover candle closes below both.
-    elif crossed_down and close_now < ema3_now and close_now < ema8_now:
-        side = "SHORT"
-        entry = close_now
-        initial_sl = previous_high
-        risk = initial_sl - entry
-        target = entry - (risk * rr_value)
+    # chart uses timeframe bars with price line and markers
+    chart = indicators.tail(180).copy()
+    fig = go.Figure()
+    fig.add_trace(go.Candlestick(x=chart.index, open=chart["open"], high=chart["high"],
+                                low=chart["low"], close=chart["close"], name="BTC candles"))
+    fig.add_trace(go.Scatter(x=chart.index, y=chart["ema9"], name="EMA 9", mode="lines"))
+    fig.add_hline(y=live_price, line_dash="dot", annotation_text="Live price")
+    if st.session_state.trigger:
+        fig.add_hline(y=st.session_state.trigger["high"], line_dash="dash", annotation_text="Breakout")
+    if st.session_state.position and st.session_state.position["tsl"] is not None:
+        fig.add_hline(y=st.session_state.position["tsl"], line_dash="dash", annotation_text="TSL")
+    fig.update_layout(height=600, xaxis_rangeslider_visible=False, margin=dict(l=10,r=10,t=35,b=10))
+    st.plotly_chart(fig, use_container_width=True)
+
+    if st.session_state.trades:
+        st.subheader("Paper trade history")
+        trades_df = pd.DataFrame(st.session_state.trades)
+        st.dataframe(trades_df, use_container_width=True)
+        total_pnl = trades_df["P&L (USDT)"].sum()
+        wins = (trades_df["P&L (USDT)"] > 0).sum()
+        st.metric("Closed trade P&L (USDT)", f"{total_pnl:,.2f}")
+        st.metric("Win rate", f"{(wins/len(trades_df))*100:.1f}%")
+        st.download_button("Download trade history CSV", trades_df.to_csv(index=False), "paper_trades.csv", "text/csv")
     else:
-        return
+        st.caption("No closed paper trades yet.")
 
-    if risk <= 0:
-        return
-
-    cost = entry * float(qty_btc)
-    if cost > st.session_state.cash_usdt:
-        st.warning("Paper account cash సరిపోవడం లేదు; entry తీసుకోలేదు.")
-        return
-
-    # Reserve entry notional for either simulated long or short position.
-    st.session_state.cash_usdt -= cost
-    st.session_state.position = {
-        "side": side,
-        "entry": entry,
-        "stop": initial_sl,
-        "initial_sl": initial_sl,
-        "target": target,
-        "qty": float(qty_btc),
-        "entry_time": str(latest_closed["open_time"]),
-    }
-    st.session_state.last_trail_candle = None
-    st.session_state.trade_log.insert(0, {
-        "Time (UTC)": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-        "Side": side,
-        "Reason": "EMA 3/8 CROSSOVER",
-        "Entry": entry,
-        "Exit": None,
-        "Qty BTC": float(qty_btc),
-        "P&L USDT": None,
-    })
-    st.session_state.sound_event = "buy"
-
-# ---- Controls ----
-left, middle, right = st.columns(3)
-with left:
-    if st.button("▶ Start Bot", type="primary", use_container_width=True, disabled=st.session_state.bot_running):
-        st.session_state.active_interval = selected_interval
-        st.session_state.bot_running = True
-        st.session_state.last_signal_candle = str(closed.iloc[-1]["open_time"])
-        st.success("Bot started. కొత్త crossover కోసం వేచి ఉంటుంది.")
-        st.rerun()
-with middle:
-    if st.button("■ Stop Bot", use_container_width=True, disabled=not st.session_state.bot_running):
-        st.session_state.bot_running = False
-        st.rerun()
-with right:
-    if st.button("↻ Refresh", use_container_width=True):
-        st.rerun()
-
-# ---- Strategy processing ----
-process_strategy()
-
-# ---- Manual exit ----
-position = st.session_state.position
-if isinstance(position, dict):
-    if st.button("MANUAL EXIT – Close Position", type="primary", use_container_width=True):
-        close_position(float(live["close"]), "MANUAL EXIT")
-        st.rerun()
-
-# ---- Sound event ----
-event = st.session_state.sound_event
-if event:
-    play_sound(event)
-    st.session_state.sound_event = None
-
-# ---- Status and metrics ----
-current_price = float(live["close"])
-position = st.session_state.position
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("BTCUSDT Price", f"${current_price:,.2f}")
-m2.metric("EMA 3", f"{float(live['ema9']):,.2f}")
-m3.metric("EMA 8", f"{float(live['ema21']):,.2f}")
-m4.metric("Bot Status", "RUNNING" if st.session_state.bot_running else "STOPPED")
-
-if st.session_state.last_exit_message:
-    st.info(st.session_state.last_exit_message)
-
-if isinstance(position, dict):
-    entry = float(position.get("entry", current_price))
-    stop = position.get("stop")
-    target = position.get("target")
-    qty = float(position.get("qty", qty_btc))
-    unrealized = ((entry - current_price) if position.get("side") == "SHORT" else (current_price - entry)) * qty
-    a, b, c, d = st.columns(4)
-    a.metric("Position", str(position.get("side", "BUY")))
-    b.metric("Entry", f"${entry:,.2f}")
-    c.metric("SL / TSL", f"${float(stop):,.2f}" if stop is not None else "—")
-    d.metric("Target", f"${float(target):,.2f}" if target is not None else "—")
-    st.metric("Unrealized P&L", f"{unrealized:+.4f} USDT")
-else:
-    st.info("Open position లేదు. Bot RUNNING అయితే EMA 3/8 bullish లేదా bearish crossover కోసం వేచి ఉంటుంది.")
-
-# ---- Chart ----
-plot_df = df.tail(150).copy()
-fig = go.Figure()
-fig.add_trace(go.Candlestick(
-    x=plot_df["open_time"], open=plot_df["open"], high=plot_df["high"],
-    low=plot_df["low"], close=plot_df["close"], name="BTCUSDT"
-))
-fig.add_trace(go.Scatter(x=plot_df["open_time"], y=plot_df["ema9"],
-                         mode="lines", name="EMA 3", line=dict(width=1.5)))
-fig.add_trace(go.Scatter(x=plot_df["open_time"], y=plot_df["ema21"],
-                         mode="lines", name="EMA 8", line=dict(width=1.5)))
-position = st.session_state.position
-if isinstance(position, dict):
-    entry_level = position.get("entry")
-    stop_level = position.get("stop")
-    target_level = position.get("target")
-    if entry_level is not None:
-        fig.add_hline(y=float(entry_level), line_dash="dot", annotation_text="ENTRY")
-    if stop_level is not None:
-        fig.add_hline(y=float(stop_level), line_dash="dash", annotation_text="SL / TSL")
-    if target_level is not None:
-        fig.add_hline(y=float(target_level), line_dash="dash", annotation_text="TARGET")
-fig.update_layout(
-    height=650, xaxis_rangeslider_visible=False,
-    title=f"{SYMBOL} • {selected_interval} • Binance",
-    template="plotly_dark", margin=dict(l=10, r=10, t=50, b=10),
-    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0)
-)
-st.plotly_chart(fig, use_container_width=True)
-
-# ---- Account and trade log ----
-st.subheader("Paper Account")
-x, y = st.columns(2)
-x.metric("Available Cash", f"{st.session_state.cash_usdt:,.2f} USDT")
-y.metric("Completed Trades", sum(1 for t in st.session_state.trade_log if t.get("Exit") is not None))
-if st.session_state.trade_log:
-    st.subheader("Trade Log")
-    st.dataframe(pd.DataFrame(st.session_state.trade_log), use_container_width=True, hide_index=True)
-else:
-    st.caption("ఇంకా trades లేవు.")
-
-st.caption("గమనిక: ఈ app Binance public BTCUSDT spot candles మాత్రమే ఉపయోగిస్తుంది. ఇది paper trading; నిజమైన orders కాదు. Stop Bot చేస్తే SL/Target monitoring కూడా pause అవుతుంది.")
-st.caption(f"Last refresh: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-
-# ---- Auto refresh while bot is running ----
-if st.session_state.bot_running:
-    time.sleep(int(refresh_seconds))
+    st.caption(f"Last refresh: {datetime.now().strftime('%H:%M:%S')} local app time. Data refreshes automatically.")
+    time.sleep(refresh_seconds)
     st.rerun()
+
+except requests.exceptions.RequestException as e:
+    st.error(f"Live market data load failed: {e}")
+    st.info("If Binance is unavailable in your region, try again later. This app uses the public market-data API.")
+except Exception as e:
+    st.error(f"App error: {e}")
