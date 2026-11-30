@@ -163,7 +163,9 @@ try:
                 pos["tsl"] = new_tsl
             else:
                 pos["tsl"] = max(float(pos["tsl"]), new_tsl) if pos.get("direction", "LONG") == "LONG" else min(float(pos["tsl"]), new_tsl)
-        stop_hit = (live_price <= pos["tsl"]) if pos.get("direction", "LONG") == "LONG" else (live_price >= pos["tsl"])
+        stop_hit = False
+        if pos["tsl"] is not None:
+            stop_hit = (live_price <= pos["tsl"]) if pos.get("direction", "LONG") == "LONG" else (live_price >= pos["tsl"])
         if pos["tsl"] is not None and stop_hit:
             exit_now = True
             exit_price = live_price
