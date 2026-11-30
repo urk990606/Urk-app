@@ -42,6 +42,7 @@ def resample_data(df, minutes):
 def add_indicators(df):
     d = df.copy()
     d["ema9"] = d["close"].ewm(span=9, adjust=False).mean()
+    d["ema21"] = d["close"].ewm(span=21, adjust=False).mean()
     delta = d["close"].diff()
     gains = delta.clip(lower=0)
     losses = -delta.clip(upper=0)
@@ -69,6 +70,8 @@ def make_beep(freq=880, dur=0.22):
 def beep():
     st.audio(make_beep(), format="audio/wav", autoplay=True)
 
+if "bot_running" not in st.session_state:
+    st.session_state.bot_running = False
 if "position" not in st.session_state:
     st.session_state.position = None
 if "trigger" not in st.session_state:
@@ -80,10 +83,20 @@ if "last_entry_beep" not in st.session_state:
 if "last_exit_beep" not in st.session_state:
     st.session_state.last_exit_beep = False
 
+ctrl1, ctrl2 = st.columns(2)
+with ctrl1:
+    if st.button("▶️ Bot Start", type="primary", use_container_width=True):
+        st.session_state.bot_running = True
+with ctrl2:
+    if st.button("⏹ Bot Stop", use_container_width=True):
+        st.session_state.bot_running = False
+        st.session_state.trigger = None
+st.markdown("**Bot status:** " + ("🟢 RUNNING" if st.session_state.bot_running else "🔴 STOPPED"))
+
 tf_label = st.selectbox("Chart timeframe", list(TF_OPTIONS.keys()), index=1)
 minutes = int(TF_OPTIONS[tf_label].replace("min",""))
 refresh_seconds = st.select_slider("Refresh interval (seconds)", options=[2,3,5,10], value=3)
-st.caption("Signal is evaluated using the most recently completed selected-timeframe candle. Entry trigger is its high.")
+st.caption("Signal is evaluated using the most recently completed selected-timeframe candle. Entry trigger is its high. Start enables trading logic; Stop pauses entry and automatic TSL/exit monitoring.")
 
 try:
     df1 = get_1m_data(1000)
@@ -105,27 +118,34 @@ try:
     signal_candle = indicators.iloc[-1]
     signal_time = indicators.index[-1]
     is_green = signal_candle["close"] > signal_candle["open"]
-    setup_ok = (signal_candle["close"] > signal_candle["ema9"]) and (signal_candle["rsi"] > 50) and is_green
+    setup_ok = (signal_candle["close"] > signal_candle["ema9"]) and (signal_candle["close"] > signal_candle["ema21"]) and (signal_candle["ema9"] > signal_candle["ema21"]) and (signal_candle["rsi"] > 50) and is_green
+    short_setup_ok = (signal_candle["close"] < signal_candle["ema9"]) and (signal_candle["close"] < signal_candle["ema21"]) and (signal_candle["ema9"] < signal_candle["ema21"]) and (signal_candle["rsi"] < 50) and (signal_candle["close"] < signal_candle["open"])
 
     # Track the current setup from the last closed timeframe candle.
     setup_key = str(signal_time)
-    if st.session_state.position is None:
-        if setup_ok:
+    if st.session_state.bot_running and st.session_state.position is None:
+        if setup_ok or short_setup_ok:
+            direction = "LONG" if setup_ok else "SHORT"
             if st.session_state.trigger is None or st.session_state.trigger.get("key") != setup_key:
                 st.session_state.trigger = {"key": setup_key, "high": float(signal_candle["high"]),
-                                           "low": float(signal_candle["low"]), "time": signal_time}
+                                           "low": float(signal_candle["low"]), "time": signal_time,
+                                           "direction": direction}
         else:
             # Only clear if the latest closed candle no longer meets the setup.
             st.session_state.trigger = None
 
     # Entry on price crossing above the setup candle high.
-    if st.session_state.position is None and st.session_state.trigger is not None:
+    if st.session_state.bot_running and st.session_state.position is None and st.session_state.trigger is not None:
         trigger_high = st.session_state.trigger["high"]
-        if live_price > trigger_high:
+        trigger_low = st.session_state.trigger["low"]
+        direction = st.session_state.trigger.get("direction", "LONG")
+        trigger_condition = live_price > trigger_high if direction == "LONG" else live_price < trigger_low
+        if trigger_condition:
             st.session_state.position = {
                 "entry": live_price, "entry_time": now_utc,
                 "entry_1m_open": closed_1m.index[-1],
-                "tsl": None, "setup_high": trigger_high, "tf": minutes
+                "tsl": None, "setup_high": trigger_high, "setup_low": trigger_low, "tf": minutes,
+                "direction": direction
             }
             st.session_state.trigger = None
             beep()
@@ -138,15 +158,16 @@ try:
         trail_candidates = closed_1m[closed_1m.index > pos["entry_1m_open"]]
         if len(trail_candidates):
             last_1m = trail_candidates.iloc[-1]
-            new_tsl = float(last_1m["low"])
+            new_tsl = float(last_1m["low"] if pos.get("direction", "LONG") == "LONG" else last_1m["high"])
             if pos["tsl"] is None:
                 pos["tsl"] = new_tsl
             else:
-                pos["tsl"] = max(float(pos["tsl"]), new_tsl)
-        if pos["tsl"] is not None and live_price <= pos["tsl"]:
+                pos["tsl"] = max(float(pos["tsl"]), new_tsl) if pos.get("direction", "LONG") == "LONG" else min(float(pos["tsl"]), new_tsl)
+        stop_hit = (live_price <= pos["tsl"]) if pos.get("direction", "LONG") == "LONG" else (live_price >= pos["tsl"])
+        if pos["tsl"] is not None and stop_hit:
             exit_now = True
             exit_price = live_price
-            pnl = exit_price - float(pos["entry"])
+            pnl = (exit_price - float(pos["entry"])) if pos.get("direction", "LONG") == "LONG" else (float(pos["entry"]) - exit_price)
             st.session_state.trades.append({
                 "Entry time": str(pos["entry_time"]),
                 "Exit time": str(now_utc),
@@ -164,12 +185,16 @@ try:
     # Status metrics
     c1,c2,c3,c4 = st.columns(4)
     c1.metric("BTCUSDT live price", f"${live_price:,.2f}")
-    c2.metric("9 EMA", f"${signal_candle['ema9']:,.2f}")
+    c2.metric("EMA 9 / 21", f"${signal_candle['ema9']:,.2f} / ${signal_candle['ema21']:,.2f}")
     c3.metric("RSI (14)", f"{signal_candle['rsi']:.2f}")
     c4.metric(f"{minutes}-min candle", "GREEN" if is_green else "RED")
 
     st.subheader("Signal conditions (last completed candle)")
-    st.write("Price close above EMA9:", "✅" if signal_candle["close"] > signal_candle["ema9"] else "❌")
+    st.write("Price above EMA9:", "✅" if signal_candle["close"] > signal_candle["ema9"] else "❌")
+    st.write("Price above EMA21:", "✅" if signal_candle["close"] > signal_candle["ema21"] else "❌")
+    st.write("EMA9 above EMA21 (long):", "✅" if signal_candle["ema9"] > signal_candle["ema21"] else "❌")
+    st.write("EMA9 below EMA21 (short):", "✅" if signal_candle["ema9"] < signal_candle["ema21"] else "❌")
+    st.write("Short setup ready:", "🟠" if short_setup_ok else "⚪")
     st.write("RSI above 50:", "✅" if signal_candle["rsi"] > 50 else "❌")
     st.write("Green candle:", "✅" if is_green else "❌")
     st.write("Setup ready:", "🟢" if setup_ok else "⚪")
@@ -186,7 +211,7 @@ try:
         m3.metric("Unrealized P&L", f"${live_price-pos['entry']:,.2f}")
         if st.button("Manual Paper Exit", type="primary"):
             exit_price = live_price
-            pnl = exit_price - float(pos["entry"])
+            pnl = (exit_price - float(pos["entry"])) if pos.get("direction", "LONG") == "LONG" else (float(pos["entry"]) - exit_price)
             st.session_state.trades.append({
                 "Entry time": str(pos["entry_time"]),
                 "Exit time": str(now_utc),
@@ -208,9 +233,10 @@ try:
     fig.add_trace(go.Candlestick(x=chart.index, open=chart["open"], high=chart["high"],
                                 low=chart["low"], close=chart["close"], name="BTC candles"))
     fig.add_trace(go.Scatter(x=chart.index, y=chart["ema9"], name="EMA 9", mode="lines"))
+    fig.add_trace(go.Scatter(x=chart.index, y=chart["ema21"], name="EMA 21", mode="lines"))
     fig.add_hline(y=live_price, line_dash="dot", annotation_text="Live price")
     if st.session_state.trigger:
-        fig.add_hline(y=st.session_state.trigger["high"], line_dash="dash", annotation_text="Breakout")
+        fig.add_hline(y=st.session_state.trigger["high"] if st.session_state.trigger.get("direction", "LONG") == "LONG" else st.session_state.trigger["low"], line_dash="dash", annotation_text="Breakout")
     if st.session_state.position and st.session_state.position["tsl"] is not None:
         fig.add_hline(y=st.session_state.position["tsl"], line_dash="dash", annotation_text="TSL")
     fig.update_layout(height=600, xaxis_rangeslider_visible=False, margin=dict(l=10,r=10,t=35,b=10))
