@@ -7,14 +7,14 @@ import time, io, wave, math
 from datetime import datetime
 
 st.set_page_config(page_title="BTC 1-Min EMA Crossover Paper Bot", page_icon="📈", layout="wide")
-st.title("📈 BTCUSDT — 1-Min EMA 9/21 Crossover Paper Bot")
-st.caption("Paper trading only. Long on bullish EMA9/EMA21 cross; short on bearish cross. TSL = crossover candle low/high.")
+st.title("📈 BTCUSDT — EMA 9/21 Crossover Paper Bot")
+st.caption("Paper trading only. Long on bullish EMA9/EMA21 cross; short on bearish cross. Stop = crossover candle low/high. Chart zoom/pan should persist across refresh.")
 
 KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
 PRICE_URL = "https://data-api.binance.vision/api/v3/ticker/price"
 
-def fetch_1m(limit=500):
-    r = requests.get(KLINES_URL, params={"symbol":"BTCUSDT","interval":"1m","limit":limit}, timeout=15)
+def fetch_candles(interval="1m", limit=500):
+    r = requests.get(KLINES_URL, params={"symbol":"BTCUSDT","interval":interval,"limit":limit}, timeout=15)
     r.raise_for_status()
     rows = r.json()
     cols = ["open_time","open","high","low","close","volume","close_time","qv","trades","tb","tq","ignore"]
@@ -51,9 +51,11 @@ with y:
     if st.button("⏹ Bot Stop", use_container_width=True): st.session_state.bot_running=False
 st.write("Bot status:", "🟢 RUNNING" if st.session_state.bot_running else "🔴 STOPPED")
 refresh=st.select_slider("Refresh (seconds)", options=[2,3,5,10], value=3)
+interval_label=st.selectbox("Timeframe", ["1m","3m","5m","15m"], index=0)
+interval=interval_label
 
 try:
-    d=fetch_1m(500)
+    d=fetch_candles(interval,500)
     px_resp=requests.get(PRICE_URL, params={"symbol":"BTCUSDT"}, timeout=10); px_resp.raise_for_status()
     live_price=float(px_resp.json()["price"])
     now=pd.Timestamp.now(tz="UTC")
@@ -68,7 +70,7 @@ try:
     cur_up=cur["ema9"] > cur["ema21"]
     bullish_cross=(not prev_up) and cur_up
     bearish_cross=prev_up and (not cur_up)
-    crossover_key=str(closed.index[-1])
+    crossover_key=f"{interval}-{closed.index[-1]}"
     c1,c2,c3=st.columns(3)
     c1.metric("BTCUSDT",f"${live_price:,.2f}")
     c2.metric("EMA 9",f"${cur['ema9']:,.2f}")
@@ -117,8 +119,10 @@ try:
         fig.add_hline(y=p["stop"],line_dash="dash",annotation_text=f"{p['side']} SL")
         fig.add_hline(y=p["entry"],line_dash="dash",annotation_text="Entry")
     fig.update_layout(height=620,template="plotly_dark",xaxis_rangeslider_visible=False,
-        margin=dict(l=10,r=10,t=30,b=10),yaxis=dict(side="right"),legend=dict(orientation="h"))
-    st.plotly_chart(fig,use_container_width=True)
+        margin=dict(l=10,r=10,t=30,b=10),yaxis=dict(side="right"),legend=dict(orientation="h"),
+        uirevision=f"BTCUSDT-{interval}")
+    fig.update_xaxes(uirevision=f"BTCUSDT-{interval}")
+    st.plotly_chart(fig,use_container_width=True, key=f"btc_chart_{interval}")
 
     st.subheader("Crossover")
     st.write("Bullish EMA9 crossing above EMA21:", "🟢" if bullish_cross else "⚪")
@@ -150,7 +154,7 @@ try:
         st.dataframe(trades,use_container_width=True)
         st.metric("Total closed P&L (USDT)",f"{trades['P&L USDT'].sum():,.2f}")
         st.download_button("Download CSV",trades.to_csv(index=False),"paper_trades.csv","text/csv")
-    st.caption(f"Refresh time: {datetime.now().strftime('%H:%M:%S')}")
+    st.caption(f"Timeframe: {interval_label} | Refresh time: {datetime.now().strftime('%H:%M:%S')}")
     if st.session_state.bot_running:
         time.sleep(refresh)
         st.rerun()
