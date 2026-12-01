@@ -1,6 +1,7 @@
 """
-Streamlit scanner (upside / CE side) - 5 minute candles
-Rule: 20 MA below 50 MA, and price crosses above 20 MA (previous close <= 20 MA, latest close > 20 MA)
+Streamlit scanner (upside / CE side) - 15 minute candles
+Rule: 20 MA below 50 MA, price crosses above 20 MA (previous close <= 20 MA, latest close > 20 MA),
+and RSI(14) above 50
 
 Data: yfinance (free, NSE data is delayed ~15 min). Swap get_data() later for Fyers/Dhan.
 Telegram (optional): add BOT_TOKEN and CHAT_ID in Streamlit "Secrets".
@@ -28,7 +29,18 @@ SYMBOLS = [
 ]
 
 FAST, SLOW = 20, 50
-INTERVAL = "5m"
+INTERVAL = "15m"
+CANDLE_MIN = 15
+RSI_LEN, RSI_MIN = 14, 50
+
+
+def rsi(close, length=RSI_LEN):
+    """Wilder RSI"""
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / length, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / length, adjust=False).mean()
+    rs = gain / loss.replace(0, float("nan"))
+    return 100 - 100 / (1 + rs)
 
 
 def secret(name):
@@ -50,7 +62,7 @@ def sent_alerts():
 def get_data(tickers):
     """Replace this function when the Fyers / Dhan feed is ready."""
     return yf.download(
-        tickers, period="5d", interval=INTERVAL, group_by="ticker",
+        tickers, period="10d", interval=INTERVAL, group_by="ticker",
         progress=False, auto_adjust=False, threads=True,
     )
 
@@ -70,21 +82,24 @@ def scan():
         checked += 1
 
         start = df.index[-1]  # ignore the candle that is still forming
-        if start + pd.Timedelta(minutes=5) > pd.Timestamp.now(tz=start.tz):
+        if start + pd.Timedelta(minutes=CANDLE_MIN) > pd.Timestamp.now(tz=start.tz):
             df = df.iloc[:-1]
 
         close = df["Close"]
         ma20 = close.rolling(FAST).mean()
         ma50 = close.rolling(SLOW).mean()
+        rsi_now = rsi(close).iloc[-1]
         trend_ok = ma20.iloc[-1] < ma50.iloc[-1]
         crossed_up = close.iloc[-2] <= ma20.iloc[-2] and close.iloc[-1] > ma20.iloc[-1]
-        if trend_ok and crossed_up:
+        rsi_ok = rsi_now > RSI_MIN
+        if trend_ok and crossed_up and rsi_ok:
             hits.append({
                 "Stock": sym,
                 "Candle": df.index[-1].strftime("%d %b %H:%M"),
                 "Price": round(float(close.iloc[-1]), 2),
                 "20 MA": round(float(ma20.iloc[-1]), 2),
                 "50 MA": round(float(ma50.iloc[-1]), 2),
+                "RSI": round(float(rsi_now), 1),
             })
     return hits, checked
 
@@ -96,9 +111,9 @@ def send_telegram(hits):
     new = [h for h in hits if (h["Stock"], h["Candle"]) not in done]
     if not new:
         return False
-    lines = ["Scanner (5m): price crossed above 20 MA, 20 MA below 50 MA"]
+    lines = [f"Scanner ({INTERVAL}): price crossed above 20 MA, 20 MA below 50 MA, RSI above {RSI_MIN}"]
     for h in new:
-        lines.append(f"{h['Stock']}  {h['Candle']}  Price {h['Price']}  20MA {h['20 MA']}  50MA {h['50 MA']}")
+        lines.append(f"{h['Stock']}  {h['Candle']}  Price {h['Price']}  20MA {h['20 MA']}  50MA {h['50 MA']}  RSI {h['RSI']}")
     try:
         requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
@@ -110,11 +125,11 @@ def send_telegram(hits):
         return False
 
 
-st.set_page_config(page_title="5m Scanner", layout="wide")
+st.set_page_config(page_title="15m Scanner", layout="wide")
 st_autorefresh(interval=5 * 60 * 1000, key="refresh")  # reload every 5 minutes
 
-st.title("Intraday Scanner - 5m")
-st.caption("20 MA below 50 MA, and price crosses above 20 MA. Data: yfinance (about 15 min delayed).")
+st.title("Intraday Scanner - 15m")
+st.caption("20 MA below 50 MA, price crosses above 20 MA, RSI above 50. Data: yfinance (about 15 min delayed).")
 
 if st.button("Scan now"):
     scan.clear()
