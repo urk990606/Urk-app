@@ -1,23 +1,17 @@
 """
-Intraday scanner (upside / CE side) - 5 minute candles
-Rule:
-  1. 20 MA is below 50 MA
-  2. Price crosses 20 MA upward (previous close <= 20 MA, latest close > 20 MA)
+Streamlit scanner (upside / CE side) - 5 minute candles
+Rule: 20 MA below 50 MA, and price crosses above 20 MA (previous close <= 20 MA, latest close > 20 MA)
 
 Data: yfinance (free, NSE data is delayed ~15 min). Swap get_data() later for Fyers/Dhan.
-
-Run once:        python scanner.py
-Run every 5 min: python scanner.py --loop
-Telegram:        set BOT_TOKEN and CHAT_ID (env vars) or fill the two values below.
+Telegram (optional): add BOT_TOKEN and CHAT_ID in Streamlit "Secrets".
 """
 import os
-import sys
-import time
-from datetime import datetime
 
 import pandas as pd
 import requests
+import streamlit as st
 import yfinance as yf
+from streamlit_autorefresh import st_autorefresh
 
 # ---- Edit this list: Nifty 50 (verify current constituents), add Nifty 100 later ----
 SYMBOLS = [
@@ -33,30 +27,39 @@ SYMBOLS = [
     "ULTRACEMCO", "WIPRO",
 ]
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-CHAT_ID = os.getenv("CHAT_ID", "")
-
 FAST, SLOW = 20, 50
 INTERVAL = "5m"
+
+
+def secret(name):
+    try:
+        return st.secrets[name]
+    except Exception:
+        return os.getenv(name, "")
+
+
+BOT_TOKEN = secret("BOT_TOKEN")
+CHAT_ID = secret("CHAT_ID")
+
+
+@st.cache_resource
+def sent_alerts():
+    return set()  # remembers which (stock, candle time) alerts were already sent
 
 
 def get_data(tickers):
     """Replace this function when the Fyers / Dhan feed is ready."""
     return yf.download(
-        tickers,
-        period="5d",
-        interval=INTERVAL,
-        group_by="ticker",
-        progress=False,
-        auto_adjust=False,
-        threads=True,
+        tickers, period="5d", interval=INTERVAL, group_by="ticker",
+        progress=False, auto_adjust=False, threads=True,
     )
 
 
+@st.cache_data(ttl=240, show_spinner="Scanning...")
 def scan():
     tickers = [s + ".NS" for s in SYMBOLS]
     data = get_data(tickers)
-    hits = []
+    hits, checked = [], 0
     for sym, t in zip(SYMBOLS, tickers):
         try:
             df = data[t].dropna(subset=["Close"])
@@ -64,71 +67,66 @@ def scan():
             continue
         if len(df) < SLOW + 3:
             continue
+        checked += 1
 
-        # ignore the candle that is still forming
-        start = df.index[-1]
+        start = df.index[-1]  # ignore the candle that is still forming
         if start + pd.Timedelta(minutes=5) > pd.Timestamp.now(tz=start.tz):
             df = df.iloc[:-1]
 
         close = df["Close"]
         ma20 = close.rolling(FAST).mean()
         ma50 = close.rolling(SLOW).mean()
-
         trend_ok = ma20.iloc[-1] < ma50.iloc[-1]
         crossed_up = close.iloc[-2] <= ma20.iloc[-2] and close.iloc[-1] > ma20.iloc[-1]
         if trend_ok and crossed_up:
-            hits.append(
-                {
-                    "stock": sym,
-                    "time": df.index[-1].strftime("%H:%M"),
-                    "price": round(float(close.iloc[-1]), 2),
-                    "ma20": round(float(ma20.iloc[-1]), 2),
-                    "ma50": round(float(ma50.iloc[-1]), 2),
-                }
-            )
-    return hits
+            hits.append({
+                "Stock": sym,
+                "Candle": df.index[-1].strftime("%d %b %H:%M"),
+                "Price": round(float(close.iloc[-1]), 2),
+                "20 MA": round(float(ma20.iloc[-1]), 2),
+                "50 MA": round(float(ma50.iloc[-1]), 2),
+            })
+    return hits, checked
 
 
-def format_hits(hits):
-    if not hits:
-        return "No stocks match right now."
-    lines = ["Scanner (5m): price crossed above 20 MA, 20 MA below 50 MA"]
-    for h in hits:
-        lines.append(
-            f"{h['stock']}  {h['time']}  Price {h['price']}  20MA {h['ma20']}  50MA {h['ma50']}"
-        )
-    return "\n".join(lines)
-
-
-def send_telegram(text):
+def send_telegram(hits):
     if not BOT_TOKEN or not CHAT_ID:
-        return
+        return False
+    done = sent_alerts()
+    new = [h for h in hits if (h["Stock"], h["Candle"]) not in done]
+    if not new:
+        return False
+    lines = ["Scanner (5m): price crossed above 20 MA, 20 MA below 50 MA"]
+    for h in new:
+        lines.append(f"{h['Stock']}  {h['Candle']}  Price {h['Price']}  20MA {h['20 MA']}  50MA {h['50 MA']}")
     try:
         requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            data={"chat_id": CHAT_ID, "text": text},
-            timeout=15,
+            data={"chat_id": CHAT_ID, "text": "\n".join(lines)}, timeout=15,
         )
-    except requests.RequestException as e:
-        print("Telegram error:", e)
+        done.update((h["Stock"], h["Candle"]) for h in new)
+        return True
+    except requests.RequestException:
+        return False
 
 
-def run_once():
-    hits = scan()
-    text = format_hits(hits)
-    print(datetime.now().strftime("%H:%M:%S"), "\n" + text + "\n")
-    if hits:  # only alert when something matches
-        send_telegram(text)
+st.set_page_config(page_title="5m Scanner", layout="wide")
+st_autorefresh(interval=5 * 60 * 1000, key="refresh")  # reload every 5 minutes
 
+st.title("Intraday Scanner - 5m")
+st.caption("20 MA below 50 MA, and price crosses above 20 MA. Data: yfinance (about 15 min delayed).")
 
-def seconds_to_next_candle():
-    now = time.time()
-    return 300 - (now % 300) + 10  # 10 sec after each 5-min mark
+if st.button("Scan now"):
+    scan.clear()
 
-
-if __name__ == "__main__":
-    run_once()
-    if "--loop" in sys.argv:
-        while True:
-            time.sleep(seconds_to_next_candle())
-            run_once()
+try:
+    hits, checked = scan()
+    st.write(f"Stocks checked: {checked} of {len(SYMBOLS)}")
+    if hits:
+        st.dataframe(pd.DataFrame(hits), use_container_width=True, hide_index=True)
+        if send_telegram(hits):
+            st.success("Telegram alert sent")
+    else:
+        st.info("No stocks match right now.")
+except Exception as e:
+    st.error(f"Scan failed: {e}")
