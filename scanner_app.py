@@ -3,9 +3,16 @@ Streamlit scanner (upside / CE side) - 15 minute candles
 Rule: 20 MA below 50 MA, price crosses above 20 MA (previous close <= 20 MA, latest close > 20 MA),
 and RSI(14) above 50
 
+Universe: choose Nifty 50 / 100 / 200 on the page.
+Symbol lists are read, in this order, from:
+  1. a CSV file in the repo (ind_nifty100list.csv / ind_nifty200list.csv / ind_nifty50list.csv)
+  2. the NSE website (auto, always the latest constituents)
+  3. built-in Nifty 50 list (only for Nifty 50)
+
 Data: yfinance (free, NSE data is delayed ~15 min). Swap get_data() later for Fyers/Dhan.
 Telegram (optional): add BOT_TOKEN and CHAT_ID in Streamlit "Secrets".
 """
+import io
 import os
 
 import pandas as pd
@@ -14,8 +21,30 @@ import streamlit as st
 import yfinance as yf
 from streamlit_autorefresh import st_autorefresh
 
-# ---- Edit this list: Nifty 50 (verify current constituents), add Nifty 100 later ----
-SYMBOLS = [
+FAST, SLOW = 20, 50
+INTERVAL = "15m"
+CANDLE_MIN = 15
+RSI_LEN, RSI_MIN = 14, 50
+CHUNK = 50  # tickers per yfinance request
+
+INDEX_FILES = {
+    "Nifty 50": "ind_nifty50list.csv",
+    "Nifty 100": "ind_nifty100list.csv",
+    "Nifty 200": "ind_nifty200list.csv",
+}
+URLS = [
+    "https://nsearchives.nseindia.com/content/indices/{f}",
+    "https://www.niftyindices.com/IndexConstituent/{f}",
+]
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Accept": "text/csv,*/*",
+    "Referer": "https://www.niftyindices.com/",
+}
+
+# Built-in fallback (Nifty 50) - constituents change, so prefer the CSV / NSE list
+NIFTY50_FALLBACK = [
     "ADANIENT", "ADANIPORTS", "APOLLOHOSP", "ASIANPAINT", "AXISBANK",
     "BAJAJ-AUTO", "BAJFINANCE", "BAJAJFINSV", "BEL", "BHARTIARTL",
     "CIPLA", "COALINDIA", "DRREDDY", "EICHERMOT", "ETERNAL",
@@ -27,20 +56,6 @@ SYMBOLS = [
     "TATASTEEL", "TCS", "TECHM", "TITAN", "TRENT",
     "ULTRACEMCO", "WIPRO",
 ]
-
-FAST, SLOW = 20, 50
-INTERVAL = "15m"
-CANDLE_MIN = 15
-RSI_LEN, RSI_MIN = 14, 50
-
-
-def rsi(close, length=RSI_LEN):
-    """Wilder RSI"""
-    delta = close.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1 / length, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1 / length, adjust=False).mean()
-    rs = gain / loss.replace(0, float("nan"))
-    return 100 - 100 / (1 + rs)
 
 
 def secret(name):
@@ -54,30 +69,77 @@ BOT_TOKEN = secret("BOT_TOKEN")
 CHAT_ID = secret("CHAT_ID")
 
 
+def rsi(close, length=RSI_LEN):
+    """Wilder RSI"""
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / length, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / length, adjust=False).mean()
+    rs = gain / loss.replace(0, float("nan"))
+    return 100 - 100 / (1 + rs)
+
+
+def symbols_from_df(df):
+    col = next((c for c in df.columns if c.strip().lower() == "symbol"), None)
+    if col is None:
+        return []
+    return [s.strip() for s in df[col].dropna().astype(str)]
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def load_symbols(index_name):
+    """returns (symbols, source)"""
+    f = INDEX_FILES[index_name]
+    if os.path.exists(f):
+        syms = symbols_from_df(pd.read_csv(f))
+        if syms:
+            return syms, f"{f} (repo file)"
+    for u in URLS:
+        try:
+            r = requests.get(u.format(f=f), headers=HEADERS, timeout=20)
+            r.raise_for_status()
+            syms = symbols_from_df(pd.read_csv(io.StringIO(r.text)))
+            if syms:
+                return syms, "NSE website"
+        except Exception:
+            continue
+    if index_name == "Nifty 50":
+        return NIFTY50_FALLBACK, "built-in list"
+    return [], ""
+
+
 @st.cache_resource
 def sent_alerts():
     return set()  # remembers which (stock, candle time) alerts were already sent
 
 
 def get_data(tickers):
-    """Replace this function when the Fyers / Dhan feed is ready."""
-    return yf.download(
-        tickers, period="10d", interval=INTERVAL, group_by="ticker",
-        progress=False, auto_adjust=False, threads=True,
-    )
+    """Replace this function when the Fyers / Dhan feed is ready. Returns {ticker: DataFrame}."""
+    out = {}
+    for i in range(0, len(tickers), CHUNK):
+        part = tickers[i:i + CHUNK]
+        try:
+            data = yf.download(
+                part, period="10d", interval=INTERVAL, group_by="ticker",
+                progress=False, auto_adjust=False, threads=True,
+            )
+        except Exception:
+            continue
+        for t in part:
+            try:
+                out[t] = data[t].dropna(subset=["Close"])
+            except KeyError:
+                continue
+    return out
 
 
 @st.cache_data(ttl=240, show_spinner="Scanning...")
-def scan():
-    tickers = [s + ".NS" for s in SYMBOLS]
+def scan(symbols):
+    tickers = [s + ".NS" for s in symbols]
     data = get_data(tickers)
     hits, checked = [], 0
-    for sym, t in zip(SYMBOLS, tickers):
-        try:
-            df = data[t].dropna(subset=["Close"])
-        except KeyError:
-            continue
-        if len(df) < SLOW + 3:
+    for sym, t in zip(symbols, tickers):
+        df = data.get(t)
+        if df is None or len(df) < SLOW + 3:
             continue
         checked += 1
 
@@ -131,12 +193,25 @@ st_autorefresh(interval=5 * 60 * 1000, key="refresh")  # reload every 5 minutes
 st.title("Intraday Scanner - 15m")
 st.caption("20 MA below 50 MA, price crosses above 20 MA, RSI above 50. Data: yfinance (about 15 min delayed).")
 
+index_name = st.radio("Stocks", list(INDEX_FILES), index=2, horizontal=True)
+
 if st.button("Scan now"):
     scan.clear()
 
+symbols, source = load_symbols(index_name)
+if not symbols:
+    st.error(
+        f"{index_name} list could not be loaded from the NSE website. "
+        f"Download the list (CSV) from niftyindices.com, save it as {INDEX_FILES[index_name]} "
+        "in your GitHub repo (same folder as this app), and reboot the app."
+    )
+    st.stop()
+
+st.caption(f"{index_name}: {len(symbols)} stocks (list from {source})")
+
 try:
-    hits, checked = scan()
-    st.write(f"Stocks checked: {checked} of {len(SYMBOLS)}")
+    hits, checked = scan(tuple(symbols))
+    st.write(f"Stocks checked: {checked} of {len(symbols)}")
     if hits:
         st.dataframe(pd.DataFrame(hits), use_container_width=True, hide_index=True)
         if send_telegram(hits):
