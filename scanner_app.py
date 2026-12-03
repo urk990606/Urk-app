@@ -166,25 +166,69 @@ def scan(symbols):
     return hits, checked
 
 
+def telegram_send_text(message):
+    """Send a Telegram message and verify Telegram's API response."""
+    if not BOT_TOKEN or not CHAT_ID:
+        return False, "BOT_TOKEN or CHAT_ID is missing from Streamlit Secrets."
+    try:
+        response = requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            data={"chat_id": CHAT_ID, "text": message},
+            timeout=20,
+        )
+        response.raise_for_status()
+        result = response.json()
+        if result.get("ok") is True:
+            return True, "Telegram message delivered."
+        return False, result.get("description", "Telegram API rejected the message.")
+    except requests.RequestException as exc:
+        return False, f"Telegram connection failed: {type(exc).__name__}: {exc}"
+
+
 def send_telegram(hits):
     if not BOT_TOKEN or not CHAT_ID:
-        return False
+        return False, "BOT_TOKEN or CHAT_ID is missing."
     done = sent_alerts()
     new = [h for h in hits if (h["Stock"], h["Candle"]) not in done]
     if not new:
-        return False
-    lines = [f"Scanner ({INTERVAL}): price crossed above 20 MA, 20 MA below 50 MA, RSI above {RSI_MIN}"]
+        return False, "These candle alerts were already sent."
+
+    lines = [
+        f"URK Screener | {INTERVAL}",
+        f"Rule: 20 MA below 50 MA + close crossed above 20 MA + RSI > {RSI_MIN}",
+        "",
+    ]
     for h in new:
-        lines.append(f"{h['Stock']}  {h['Candle']}  Price {h['Price']}  20MA {h['20 MA']}  50MA {h['50 MA']}  RSI {h['RSI']}")
-    try:
-        requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            data={"chat_id": CHAT_ID, "text": "\n".join(lines)}, timeout=15,
+        lines.append(
+            f"{h['Stock']} | {h['Candle']} | Price {h['Price']} | "
+            f"20MA {h['20 MA']} | 50MA {h['50 MA']} | RSI {h['RSI']}"
         )
-        done.update((h["Stock"], h["Candle"]) for h in new)
-        return True
-    except requests.RequestException:
-        return False
+
+    batches, current = [], ""
+    for line in lines:
+        candidate = current + "\n" + line if current else line
+        if len(candidate) > 3500 and current:
+            batches.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        batches.append(current)
+
+    for batch in batches:
+        ok, detail = telegram_send_text(batch)
+        if not ok:
+            return False, detail
+
+    done.update((h["Stock"], h["Candle"]) for h in new)
+    return True, f"{len(new)} signal(s) sent to Telegram."
+
+
+def test_telegram():
+    return telegram_send_text(
+        "URK Screener: Telegram connection test successful. "
+        "This is a test message; stock alerts will appear here."
+    )
 
 
 st.set_page_config(page_title="15m Scanner", layout="wide")
@@ -209,13 +253,33 @@ if not symbols:
 
 st.caption(f"{index_name}: {len(symbols)} stocks (list from {source})")
 
+with st.expander("Telegram connection", expanded=False):
+    if BOT_TOKEN and CHAT_ID:
+        st.success("BOT_TOKEN and CHAT_ID are configured.")
+        if st.button("Send Telegram test message"):
+            ok, detail = test_telegram()
+            if ok:
+                st.success(detail)
+            else:
+                st.error(detail)
+    else:
+        st.warning("Add BOT_TOKEN and CHAT_ID in Streamlit Secrets before enabling Telegram alerts.")
+    st.caption(
+        "For a private channel, add the bot as an administrator and allow it to post messages. "
+        "CHAT_ID must be the private channel's numeric ID (often starts with -100)."
+    )
+
+
 try:
     hits, checked = scan(tuple(symbols))
     st.write(f"Stocks checked: {checked} of {len(symbols)}")
     if hits:
         st.dataframe(pd.DataFrame(hits), use_container_width=True, hide_index=True)
-        if send_telegram(hits):
-            st.success("Telegram alert sent")
+        sent, detail = send_telegram(hits)
+        if sent:
+            st.success(detail)
+        elif "already" not in detail:
+            st.warning(f"Telegram alert not sent: {detail}")
     else:
         st.info("No stocks match right now.")
 except Exception as e:
