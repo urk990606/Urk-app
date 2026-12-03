@@ -1,7 +1,7 @@
 """
 Streamlit scanner (upside / CE side) - 15 minute candles
-Rule: 20 MA below 50 MA, price crosses above 20 MA (previous close <= 20 MA, latest close > 20 MA),
-and RSI(14) above 50
+Rule: EMA 20 below EMA 50 by at least 10 points, price crosses above EMA 20
+(previous close <= EMA 20, latest close > EMA 20), and RSI(14) above 50
 
 Universe: choose Nifty 50 / 100 / 200 on the page.
 Symbol lists are read, in this order, from:
@@ -148,19 +148,24 @@ def scan(symbols):
             df = df.iloc[:-1]
 
         close = df["Close"]
-        ma20 = close.rolling(FAST).mean()
-        ma50 = close.rolling(SLOW).mean()
+        ema20 = close.ewm(span=FAST, adjust=False).mean()
+        ema50 = close.ewm(span=SLOW, adjust=False).mean()
         rsi_now = rsi(close).iloc[-1]
-        trend_ok = ma20.iloc[-1] < ma50.iloc[-1]
-        crossed_up = close.iloc[-2] <= ma20.iloc[-2] and close.iloc[-1] > ma20.iloc[-1]
+
+        # Required trend separation: EMA 50 must be at least 10 price points
+        # above EMA 20. This also enforces EMA 20 < EMA 50.
+        ema_gap = float(ema50.iloc[-1] - ema20.iloc[-1])
+        trend_ok = ema_gap >= 10
+        crossed_up = close.iloc[-2] <= ema20.iloc[-2] and close.iloc[-1] > ema20.iloc[-1]
         rsi_ok = rsi_now > RSI_MIN
         if trend_ok and crossed_up and rsi_ok:
             hits.append({
                 "Stock": sym,
                 "Candle": df.index[-1].strftime("%d %b %H:%M"),
                 "Price": round(float(close.iloc[-1]), 2),
-                "20 MA": round(float(ma20.iloc[-1]), 2),
-                "50 MA": round(float(ma50.iloc[-1]), 2),
+                "20 EMA": round(float(ema20.iloc[-1]), 2),
+                "50 EMA": round(float(ema50.iloc[-1]), 2),
+                "EMA Gap": round(ema_gap, 2),
                 "RSI": round(float(rsi_now), 1),
             })
     return hits, checked
@@ -195,13 +200,14 @@ def send_telegram(hits):
 
     lines = [
         f"URK Screener | {INTERVAL}",
-        f"Rule: 20 MA below 50 MA + close crossed above 20 MA + RSI > {RSI_MIN}",
+        f"Rule: EMA 20 below EMA 50 by >= 10 points + close crossed above EMA 20 + RSI > {RSI_MIN}",
         "",
     ]
     for h in new:
         lines.append(
             f"{h['Stock']} | {h['Candle']} | Price {h['Price']} | "
-            f"20MA {h['20 MA']} | 50MA {h['50 MA']} | RSI {h['RSI']}"
+            f"20EMA {h['20 EMA']} | 50EMA {h['50 EMA']} | "
+            f"Gap {h['EMA Gap']} | RSI {h['RSI']}"
         )
 
     batches, current = [], ""
@@ -235,7 +241,7 @@ st.set_page_config(page_title="15m Scanner", layout="wide")
 st_autorefresh(interval=5 * 60 * 1000, key="refresh")  # reload every 5 minutes
 
 st.title("Intraday Scanner - 15m")
-st.caption("20 MA below 50 MA, price crosses above 20 MA, RSI above 50. Data: yfinance (about 15 min delayed).")
+st.caption("EMA 20 below EMA 50 by at least 10 points, price crosses above EMA 20, RSI above 50. Data: yfinance (about 15 min delayed).")
 
 index_name = st.radio("Stocks", list(INDEX_FILES), index=2, horizontal=True)
 
