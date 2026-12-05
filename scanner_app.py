@@ -4,7 +4,9 @@ import time
 import numpy as np
 import pandas as pd
 import requests
+import streamlit as st
 import yfinance as yf
+from streamlit_autorefresh import st_autorefresh
 
 
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
@@ -97,20 +99,70 @@ def load_symbols(index_name: str) -> list[str]:
 
 
 def scan(index_name: str = "Nifty 200"):
+    syms = load_symbols(index_name)
     hits = []
-    for sym in load_symbols(index_name):
+    for i in range(0, len(syms), 40):
+        chunk = syms[i:i + 40]
         try:
-            df = yf.download(sym, interval="5m", period="5d", progress=False, auto_adjust=False)
-            df.columns = df.columns.get_level_values(0)
-            res = upside_signal(df.dropna())
-            if res.get("signal"):
-                hits.append(sym)
-        except Exception as e:
-            print("skip", sym, e)
-        time.sleep(0.2)
+            data = yf.download(chunk, interval="5m", period="5d", group_by="ticker",
+                               progress=False, auto_adjust=False, threads=True)
+        except Exception:
+            continue
+        for s in chunk:
+            try:
+                if upside_signal(data[s].dropna()).get("signal"):
+                    hits.append(s.replace(".NS", ""))
+            except Exception:
+                pass
     return hits
 
 
-if __name__ == "__main__":
-    for name in ["Nifty 50", "Nifty 100", "Nifty 200"]:
-        print(name, scan(name))
+@st.cache_data(ttl=290, show_spinner=False)
+def scan_cached(index_name: str):
+    return scan(index_name)
+
+
+@st.cache_resource
+def sent_store():
+    return set()
+
+
+def send_telegram(text: str):
+    """Optional. Needs TELEGRAM_TOKEN and TELEGRAM_CHAT_IDS (list) in Streamlit Secrets."""
+    try:
+        token = st.secrets["TELEGRAM_TOKEN"]
+        chat_ids = st.secrets["TELEGRAM_CHAT_IDS"]
+    except Exception:
+        return
+    for cid in chat_ids:
+        try:
+            requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                          data={"chat_id": cid, "text": text}, timeout=10)
+        except Exception:
+            pass
+
+
+st.set_page_config(page_title="5m Scanner", layout="wide")
+st.title("5-min Upside Scanner")
+index_name = st.selectbox("Index", ["Nifty 50", "Nifty 100", "Nifty 200"], index=2)
+auto = st.checkbox("Auto refresh every 5 min", value=True)
+if auto:
+    st_autorefresh(interval=300000, key="auto_refresh")
+if st.button("Scan now"):
+    scan_cached.clear()
+
+with st.spinner("Scanning..."):
+    hits = scan_cached(index_name)
+
+st.caption("Data: yfinance (about 15 min delayed)")
+if hits:
+    st.success(f"{len(hits)} stock(s) matching")
+    st.dataframe(pd.DataFrame({"Symbol": hits}), use_container_width=True)
+    today = pd.Timestamp.now(tz="Asia/Kolkata").date()
+    new = [h for h in hits if (h, today) not in sent_store()]
+    if new:
+        send_telegram("5m upside signal (" + index_name + "): " + ", ".join(new))
+        for h in new:
+            sent_store().add((h, today))
+else:
+    st.info("No stock matches all conditions right now.")
