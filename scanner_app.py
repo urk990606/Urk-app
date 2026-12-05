@@ -98,9 +98,24 @@ def load_symbols(index_name: str) -> list[str]:
     return [s.strip() + ".NS" for s in df["Symbol"]]
 
 
+LABELS = {
+    "ma20_below_ma50": "20 MA below 50 MA",
+    "cross_above_ma20": "Price crosses above 20 MA",
+    "above_vwap": "Price above VWAP",
+    "above_ema9": "Price above 9 EMA",
+    "ema9_rising": "9 EMA rising",
+    "ema9_above_ma20": "9 EMA above 20 MA",
+    "rsi_above_50": "RSI above 50",
+    "squeeze_recent": "Recent BB squeeze",
+    "adx_rising_above_20": "ADX above 20 and rising",
+    "pdi_above_mdi": "+DI above -DI",
+    "volume_spike": "Volume 1.5x average",
+}
+
+
 def scan(index_name: str = "Nifty 200"):
     syms = load_symbols(index_name)
-    hits = []
+    rows, ok = [], 0
     for i in range(0, len(syms), 40):
         chunk = syms[i:i + 40]
         try:
@@ -110,11 +125,16 @@ def scan(index_name: str = "Nifty 200"):
             continue
         for s in chunk:
             try:
-                if upside_signal(data[s].dropna()).get("signal"):
-                    hits.append(s.replace(".NS", ""))
+                res = upside_signal(data[s].dropna())
+                if "ma20_below_ma50" not in res:
+                    continue
+                ok += 1
+                row = {"Symbol": s.replace(".NS", "")}
+                row.update({k: bool(res[k]) for k in LABELS})
+                rows.append(row)
             except Exception:
                 pass
-    return hits
+    return rows, ok, len(syms)
 
 
 @st.cache_data(ttl=290, show_spinner=False)
@@ -151,18 +171,38 @@ if auto:
 if st.button("Scan now"):
     scan_cached.clear()
 
-with st.spinner("Scanning..."):
-    hits = scan_cached(index_name)
+st.subheader("Conditions (tick the ones you want)")
+selected = []
+cols = st.columns(2)
+for i, (key, label) in enumerate(LABELS.items()):
+    if cols[i % 2].checkbox(label, value=True, key="c_" + key):
+        selected.append(key)
 
-st.caption("Data: yfinance (about 15 min delayed)")
-if hits:
-    st.success(f"{len(hits)} stock(s) matching")
-    st.dataframe(pd.DataFrame({"Symbol": hits}), use_container_width=True)
-    today = pd.Timestamp.now(tz="Asia/Kolkata").date()
-    new = [h for h in hits if (h, today) not in sent_store()]
-    if new:
-        send_telegram("5m upside signal (" + index_name + "): " + ", ".join(new))
-        for h in new:
-            sent_store().add((h, today))
-else:
-    st.info("No stock matches all conditions right now.")
+with st.spinner("Scanning..."):
+    rows, ok, total = scan_cached(index_name)
+
+st.caption(f"Data: yfinance (about 15 min delayed). Data received for {ok} of {total} stocks.")
+if ok == 0:
+    st.error("No stock data received. Check the internet/yfinance, or the NSE list download.")
+
+df = pd.DataFrame(rows)
+if not df.empty:
+    if selected:
+        mask = df[selected].all(axis=1)
+    else:
+        mask = pd.Series(True, index=df.index)
+    hits = df[mask]
+    if hits.empty:
+        st.info("No stock matches the ticked conditions. Untick one or two and check again.")
+    else:
+        st.success(f"{len(hits)} stock(s) match the ticked conditions")
+        show = hits[["Symbol"]].copy()
+        show["Conditions passed"] = hits[list(LABELS)].sum(axis=1)
+        st.dataframe(show.sort_values("Conditions passed", ascending=False),
+                     use_container_width=True)
+        today = pd.Timestamp.now(tz="Asia/Kolkata").date()
+        new = [h for h in hits["Symbol"] if (h, today) not in sent_store()]
+        if new:
+            send_telegram("5m upside signal (" + index_name + "): " + ", ".join(new))
+            for h in new:
+                sent_store().add((h, today))
