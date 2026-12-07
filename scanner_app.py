@@ -256,86 +256,231 @@ def scan_cached(index_name: str, tf: str, atr_min_pct: float, volume_multiplier:
     return scan(index_name, tf, atr_min_pct, volume_multiplier)
 
 
-st.set_page_config(page_title="BUY Scanner", layout="wide")
-st.title("BUY Scanner (Momentum + Reversal)")
-strategy = st.radio("Strategy", list(STRATEGIES), horizontal=True)
-c1, c2 = st.columns(2)
-index_name = c1.selectbox("Index", ["Nifty 50", "Nifty 100", "Nifty 200"], index=2)
-tfs = c2.multiselect("Timeframes", list(TIMEFRAMES), default=["5m"])
-if st.checkbox("Auto refresh every 3 min", value=True):
-    st_autorefresh(interval=180000, key="auto_refresh")
-if st.button("Scan now"):
-    scan_cached.clear()
 
-st.subheader("ATR Volatility Filter")
-atr_choice = st.selectbox(
-    "Minimum ATR (14) as % of stock price",
-    ["0.25%", "0.40%", "0.50%"],
-    index=0,
-    help="Higher values select stocks with greater recent movement. Test each setting; a higher ATR does not mean a BUY signal is safer."
-)
-atr_min_pct = float(atr_choice.replace("%", ""))
 
-volume_choice = st.selectbox(
-    "Volume spike threshold",
-    ["1.5x average volume", "2x average volume"],
-    index=0,
-    help="Choose how much the latest completed candle's volume must exceed its 20-candle average."
-)
-volume_multiplier = 1.5 if volume_choice.startswith("1.5x") else 2.0
+# -------------------- PAGE 2: PRE-BREAKOUT SCANNER --------------------
+PREBREAKOUT_TIMEFRAMES = {
+    "5m": ("5m", "5d"),
+    "15m": ("15m", "10d"),
+}
 
-st.subheader("Conditions (tick the ones you want)")
-selected = []
-cols = st.columns(2)
-for i, (key, label) in enumerate(LABELS.items()):
-    if cols[i % 2].checkbox(label, value=key in STRATEGIES[strategy],
-                            key=f"c_{strategy}_{key}"):
-        selected.append(key)
 
-for tf in tfs:
-    st.markdown(f"### {tf} candles")
-    with st.spinner(f"Scanning {tf}..."):
-        rows, ok, total = scan_cached(index_name, tf, atr_min_pct, volume_multiplier)
-    st.caption(f"yfinance data (about 15 min delayed). Received {ok} of {total} stocks.")
-    if ok == 0:
-        st.error("No data received. Check internet/yfinance or the NSE list download.")
-        continue
-    df = pd.DataFrame(rows)
-    mask = df[selected].all(axis=1) if selected else pd.Series(True, index=df.index)
-    hits = df[mask]
-    if hits.empty:
-        st.info("No stock matches. Untick one or two conditions.")
-        continue
-    st.success(f"{len(hits)} BUY candidate(s)")
-    show = hits[["Symbol"]].copy()
-    show["Conditions passed"] = hits[selected].sum(axis=1) if selected else 0
+def momentum_scan_signals(raw: pd.DataFrame, volume_multiplier: float = 1.2,
+                           atr_min_pct: float = 0.25) -> dict:
+    """Evaluate only the latest completed candle; never use the live forming candle."""
+    if raw is None or raw.empty or len(raw) < 125:
+        return {}
+    data = add_indicators(raw.iloc[:-1].copy())
+    if len(data) < 60:
+        return {}
+    now, prev = data.iloc[-1], data.iloc[-2]
+    vals = [now.Close, now.ema9, now.ma20, now.ma50, now.rsi, now.vwap,
+            now.atr_pct, now.vol_avg, now.prev_high20, prev.ema9, prev.rsi,
+            prev.atr, now.atr, now.adx, prev.adx, now.pdi, now.mdi]
+    if any(pd.isna(x) for x in vals) or now.prev_high20 <= 0 or now.vol_avg <= 0:
+        return {}
 
-    # Fetch news only for stocks that passed the selected scanner conditions.
-    news_by_symbol = {}
-    with st.spinner("Loading latest 7-day company news for BUY candidates..."):
+    distance_to_high_pct = (now.prev_high20 - now.Close) / now.prev_high20 * 100
+    pre_conditions = {
+        "Below 20-candle high": now.Close < now.prev_high20,
+        "Within 0.5% of breakout": 0 < distance_to_high_pct <= 0.5,
+        "Price above EMA9": now.Close > now.ema9,
+        "EMA9 rising": now.ema9 > prev.ema9,
+        "RSI 50–60 and rising": 50 <= now.rsi <= 60 and now.rsi > prev.rsi,
+        "Volume at least 1.2x": now.Volume >= volume_multiplier * now.vol_avg,
+        "ATR rising": now.atr > prev.atr,
+        "Above VWAP": now.Close > now.vwap,
+    }
+    confirmed_conditions = {
+        "Closed above 20-candle high": now.Close > now.prev_high20,
+        "EMA9 > MA20 > MA50": now.ema9 > now.ma20 > now.ma50,
+        "RSI above 60 and rising": now.rsi > 60 and now.rsi > prev.rsi,
+        "ADX above 20 and rising": now.adx > 20 and now.adx > prev.adx,
+        "+DI above -DI": now.pdi > now.mdi,
+        "Volume at least 1.5x": now.Volume >= 1.5 * now.vol_avg,
+        "Above VWAP": now.Close > now.vwap,
+        "ATR active": now.atr_pct >= atr_min_pct,
+    }
+    # Early signal requires the core pre-breakout structure; other checks add quality.
+    pre_core = all(pre_conditions[k] for k in (
+        "Below 20-candle high", "Within 0.5% of breakout", "Price above EMA9",
+        "EMA9 rising", "RSI 50–60 and rising", "Volume at least 1.2x"))
+    confirmed = all(confirmed_conditions.values())
+    return {
+        "CMP": round(float(now.Close), 2),
+        "Previous 20 High": round(float(now.prev_high20), 2),
+        "Distance to breakout %": round(float(distance_to_high_pct), 3),
+        "RSI": round(float(now.rsi), 1),
+        "Volume / Avg": round(float(now.Volume / now.vol_avg), 2),
+        "ATR %": round(float(now.atr_pct), 3),
+        "Pre-Breakout": bool(pre_core),
+        "Pre conditions passed": int(sum(pre_conditions.values())),
+        "Pre conditions": ", ".join(k for k, v in pre_conditions.items() if v),
+        "Confirmed Momentum": bool(confirmed),
+        "Confirmed conditions passed": int(sum(confirmed_conditions.values())),
+        "Confirmed conditions": ", ".join(k for k, v in confirmed_conditions.items() if v),
+    }
+
+
+@st.cache_data(ttl=170, show_spinner=False)
+def scan_prebreakout(tf: str, volume_multiplier: float, atr_min_pct: float):
+    interval, period = PREBREAKOUT_TIMEFRAMES[tf]
+    symbols = load_symbols("Nifty 50")
+    results, received = [], 0
+    for start in range(0, len(symbols), 25):
+        batch = symbols[start:start + 25]
+        try:
+            downloaded = yf.download(batch, interval=interval, period=period,
+                                     group_by="ticker", progress=False,
+                                     auto_adjust=False, threads=True)
+        except Exception:
+            continue
+        for ticker in batch:
+            try:
+                if len(batch) == 1:
+                    frame = downloaded.copy()
+                else:
+                    frame = downloaded[ticker].copy()
+                frame = frame.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+                signal = momentum_scan_signals(frame, volume_multiplier, atr_min_pct)
+                if signal:
+                    received += 1
+                    signal["Symbol"] = ticker.replace(".NS", "")
+                    results.append(signal)
+            except Exception:
+                continue
+    return results, received, len(symbols)
+
+
+
+st.set_page_config(page_title="URK BUY + Pre-Breakout Scanner", layout="wide")
+st.title("URK Scanner")
+page = st.radio("Select Scanner Page", ["Page 1 — URK BUY Scanner", "Page 2 — Pre-Breakout Scanner"], horizontal=True, key="scanner_page")
+
+if page == "Page 1 — URK BUY Scanner":
+    st.title("BUY Scanner (Momentum + Reversal)")
+    strategy = st.radio("Strategy", list(STRATEGIES), horizontal=True)
+    c1, c2 = st.columns(2)
+    index_name = c1.selectbox("Index", ["Nifty 50", "Nifty 100", "Nifty 200"], index=2)
+    tfs = c2.multiselect("Timeframes", list(TIMEFRAMES), default=["5m"])
+    if st.checkbox("Auto refresh every 3 min", value=True):
+        st_autorefresh(interval=180000, key="auto_refresh")
+    if st.button("Scan now"):
+        scan_cached.clear()
+
+    st.subheader("ATR Volatility Filter")
+    atr_choice = st.selectbox(
+        "Minimum ATR (14) as % of stock price",
+        ["0.25%", "0.40%", "0.50%"],
+        index=0,
+        help="Higher values select stocks with greater recent movement. Test each setting; a higher ATR does not mean a BUY signal is safer."
+    )
+    atr_min_pct = float(atr_choice.replace("%", ""))
+
+    volume_choice = st.selectbox(
+        "Volume spike threshold",
+        ["1.5x average volume", "2x average volume"],
+        index=0,
+        help="Choose how much the latest completed candle's volume must exceed its 20-candle average."
+    )
+    volume_multiplier = 1.5 if volume_choice.startswith("1.5x") else 2.0
+
+    st.subheader("Conditions (tick the ones you want)")
+    selected = []
+    cols = st.columns(2)
+    for i, (key, label) in enumerate(LABELS.items()):
+        if cols[i % 2].checkbox(label, value=key in STRATEGIES[strategy],
+                                key=f"c_{strategy}_{key}"):
+            selected.append(key)
+
+    for tf in tfs:
+        st.markdown(f"### {tf} candles")
+        with st.spinner(f"Scanning {tf}..."):
+            rows, ok, total = scan_cached(index_name, tf, atr_min_pct, volume_multiplier)
+        st.caption(f"yfinance data (about 15 min delayed). Received {ok} of {total} stocks.")
+        if ok == 0:
+            st.error("No data received. Check internet/yfinance or the NSE list download.")
+            continue
+        df = pd.DataFrame(rows)
+        mask = df[selected].all(axis=1) if selected else pd.Series(True, index=df.index)
+        hits = df[mask]
+        if hits.empty:
+            st.info("No stock matches. Untick one or two conditions.")
+            continue
+        st.success(f"{len(hits)} BUY candidate(s)")
+        show = hits[["Symbol"]].copy()
+        show["Conditions passed"] = hits[selected].sum(axis=1) if selected else 0
+
+        # Fetch news only for stocks that passed the selected scanner conditions.
+        news_by_symbol = {}
+        with st.spinner("Loading latest 7-day company news for BUY candidates..."):
+            for symbol in show["Symbol"].tolist():
+                news_by_symbol[symbol] = fetch_company_news(symbol + ".NS")
+
+        def latest_news_title(symbol):
+            items = news_by_symbol.get(symbol, [])
+            return f'{items[0]["category"]}: {items[0]["title"]}' if items else "No Recent News"
+
+        show["Top News (7 Days)"] = show["Symbol"].map(latest_news_title)
+        show = show.sort_values("Conditions passed", ascending=False)
+        st.dataframe(show, use_container_width=True, hide_index=True)
+
+        st.subheader("Top Company News & Corporate Actions — Last 7 Days")
+        st.caption("Up to 3 unique recent headlines per stock, newest first. RSS does not provide verified readership counts; material corporate announcements are prioritized.")
         for symbol in show["Symbol"].tolist():
-            news_by_symbol[symbol] = fetch_company_news(symbol + ".NS")
+            items = news_by_symbol.get(symbol, [])
+            with st.expander(f"{symbol} — Top {len(items)} news item(s)"):
+                if not items:
+                    st.info("No Recent News found in the last 7 days.")
+                else:
+                    for item in items:
+                        st.markdown(
+                            f'**{item["category"]} · {item["date"]}**  \n'
+                            f'[{item["title"]}]({item["link"]})  \n'
+                            f'<small>Source: {item["source"]}</small>',
+                            unsafe_allow_html=True,
+                        )
 
-    def latest_news_title(symbol):
-        items = news_by_symbol.get(symbol, [])
-        return f'{items[0]["category"]}: {items[0]["title"]}' if items else "No Recent News"
+else:
+    st.title("URK Pre-Breakout Scanner")
+    st.caption("Separate scanner page · NIFTY 50 · Yahoo Finance data (may be delayed)")
+    p1, p2, p3 = st.columns(3)
+    tf_choice = p1.multiselect("Timeframes", list(PREBREAKOUT_TIMEFRAMES), default=["5m", "15m"], key="pre_tf")
+    early_volume = p2.selectbox("Pre-Breakout volume", ["1.2x", "1.5x"], index=0, key="pre_vol")
+    atr_choice2 = p3.selectbox("Minimum ATR %", ["0.25", "0.40", "0.50"], index=0, key="pre_atr")
+    early_mult = float(early_volume.replace("x", ""))
+    atr_min2 = float(atr_choice2)
+    if st.checkbox("Auto refresh every 3 min", value=True, key="pre_auto"):
+        st_autorefresh(interval=180000, key="pre_auto_refresh")
+    if st.button("Scan Pre-Breakout now", key="pre_scan_now"):
+        scan_prebreakout.clear()
 
-    show["Top News (7 Days)"] = show["Symbol"].map(latest_news_title)
-    show = show.sort_values("Conditions passed", ascending=False)
-    st.dataframe(show, use_container_width=True, hide_index=True)
+    st.info("Pre-Breakout requires the completed candle to remain below the previous 20-candle high and within 0.5% of it. Confirmed Momentum requires a completed close above that high. These are screening signals, not trade instructions.")
+    for tf in tf_choice:
+        st.markdown(f"## {tf} scan")
+        with st.spinner(f"Scanning NIFTY 50 on {tf}..."):
+            records, received, total = scan_prebreakout(tf, early_mult, atr_min2)
+        st.caption(f"Yahoo Finance · received usable data for {received} of {total} symbols. Intraday data can be delayed or unavailable.")
+        if not records:
+            st.warning("No usable data or no indicators available for this timeframe. Try again during market hours.")
+            continue
+        frame = pd.DataFrame(records)
+        early = frame[frame["Pre-Breakout"]].copy()
+        confirmed = frame[frame["Confirmed Momentum"]].copy()
 
-    st.subheader("Top Company News & Corporate Actions — Last 7 Days")
-    st.caption("Up to 3 unique recent headlines per stock, newest first. RSS does not provide verified readership counts; material corporate announcements are prioritized.")
-    for symbol in show["Symbol"].tolist():
-        items = news_by_symbol.get(symbol, [])
-        with st.expander(f"{symbol} — Top {len(items)} news item(s)"):
-            if not items:
-                st.info("No Recent News found in the last 7 days.")
-            else:
-                for item in items:
-                    st.markdown(
-                        f'**{item["category"]} · {item["date"]}**  \n'
-                        f'[{item["title"]}]({item["link"]})  \n'
-                        f'<small>Source: {item["source"]}</small>',
-                        unsafe_allow_html=True,
-                    )
+        st.subheader(f"Pre-Breakout — {len(early)} stock(s)")
+        if early.empty:
+            st.info("No Pre-Breakout candidates at this scan.")
+        else:
+            early = early.sort_values(["Pre conditions passed", "Distance to breakout %"], ascending=[False, True])
+            st.dataframe(early[["Symbol", "CMP", "Previous 20 High", "Distance to breakout %", "RSI", "Volume / Avg", "ATR %", "Pre conditions passed", "Pre conditions"]], use_container_width=True, hide_index=True)
+
+        st.subheader(f"Confirmed Momentum — {len(confirmed)} stock(s)")
+        if confirmed.empty:
+            st.info("No Confirmed Momentum candidates at this scan.")
+        else:
+            confirmed = confirmed.sort_values("Confirmed conditions passed", ascending=False)
+            st.dataframe(confirmed[["Symbol", "CMP", "Previous 20 High", "RSI", "Volume / Avg", "ATR %", "Confirmed conditions passed", "Confirmed conditions"]], use_container_width=True, hide_index=True)
+
+        with st.expander(f"All scanned NIFTY 50 stocks — {tf}"):
+            st.dataframe(frame[["Symbol", "CMP", "Pre-Breakout", "Pre conditions passed", "Confirmed Momentum", "Confirmed conditions passed"]].sort_values("Symbol"), use_container_width=True, hide_index=True)
