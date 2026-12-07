@@ -1,4 +1,5 @@
 import io
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -40,6 +41,8 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     minus_dm = np.where((dn > up) & (dn > 0), dn, 0.0)
     tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
     atr = tr.ewm(alpha=1 / 14, adjust=False).mean()
+    df["atr"] = atr
+    df["atr_pct"] = (atr / c) * 100
     df["pdi"] = 100 * pd.Series(plus_dm, index=df.index).ewm(alpha=1 / 14, adjust=False).mean() / atr
     df["mdi"] = 100 * pd.Series(minus_dm, index=df.index).ewm(alpha=1 / 14, adjust=False).mean() / atr
     dx = 100 * (df["pdi"] - df["mdi"]).abs() / (df["pdi"] + df["mdi"])
@@ -52,7 +55,7 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def buy_signals(df: pd.DataFrame) -> dict:
+def buy_signals(df: pd.DataFrame, atr_min_pct: float, volume_multiplier: float) -> dict:
     """BUY side only. Checks the last COMPLETED candle (the forming one is dropped).
     Returns conditions of BOTH strategies (reversal + momentum)."""
     df = df.iloc[:-1]
@@ -68,7 +71,6 @@ def buy_signals(df: pd.DataFrame) -> dict:
         "cross_above_ma20": prev.Close <= prev.ma20 and now.Close > now.ma20,
         "above_ema9": now.Close > now.ema9,
         "ema9_above_ma20": now.ema9 > now.ma20,
-        "rsi_above_50": now.rsi > 50,
         "squeeze_recent": squeeze,
         # --- momentum ---
         "ema_stack": now.ema9 > now.ma20 > now.ma50,
@@ -79,7 +81,9 @@ def buy_signals(df: pd.DataFrame) -> dict:
         "ema9_rising": now.ema9 > prev.ema9,
         "adx_rising_above_20": now.adx > 20 and now.adx > prev.adx,
         "pdi_above_mdi": now.pdi > now.mdi,
-        "volume_spike": now.Volume > 1.5 * now.vol_avg,
+        "volume_spike": now.Volume > volume_multiplier * now.vol_avg,
+        # ATR% avoids very quiet stocks; threshold is configurable below.
+        "atr_active": now.atr_pct >= atr_min_pct,
     }
     return {k: bool(v) for k, v in conds.items()}
 
@@ -89,7 +93,6 @@ LABELS = {
     "cross_above_ma20": "Price crosses above 20 MA",
     "above_ema9": "Price above 9 EMA",
     "ema9_above_ma20": "9 EMA above 20 MA",
-    "rsi_above_50": "RSI above 50",
     "squeeze_recent": "Recent BB squeeze",
     "ema_stack": "9 EMA > 20 MA > 50 MA",
     "rsi_above_60": "RSI above 60 and rising",
@@ -99,14 +102,15 @@ LABELS = {
     "adx_rising_above_20": "ADX above 20 and rising",
     "pdi_above_mdi": "+DI above -DI",
     "volume_spike": "Volume 1.5x average",
+    "atr_active": "ATR volatility active (ATR % of price)",
 }
 
 STRATEGIES = {
     "Momentum": ["above_vwap", "ema_stack", "ema9_rising", "rsi_above_60",
-                 "adx_rising_above_20", "pdi_above_mdi", "breakout_20", "volume_spike"],
+                 "adx_rising_above_20", "pdi_above_mdi", "breakout_20", "volume_spike", "atr_active"],
     "Reversal + squeeze (original)": ["ma20_below_ma50", "cross_above_ma20", "above_vwap",
-                 "above_ema9", "ema9_rising", "ema9_above_ma20", "rsi_above_50",
-                 "squeeze_recent", "adx_rising_above_20", "pdi_above_mdi", "volume_spike"],
+                 "above_ema9", "ema9_rising", "ema9_above_ma20",
+                 "squeeze_recent", "adx_rising_above_20", "pdi_above_mdi", "volume_spike", "atr_active"],
 }
 
 BASE = "https://nsearchives.nseindia.com/content/indices/"
@@ -182,8 +186,32 @@ def fetch_company_news(symbol: str) -> list[dict]:
                 "date": published.astimezone().strftime("%d %b %Y, %I:%M %p"),
                 "category": category,
             })
-        items.sort(key=lambda x: x["published"], reverse=True)
-        return items
+        # Remove duplicate headlines from different outlets.
+        seen_titles = set()
+        unique_items = []
+        for article in items:
+            normalized = re.sub(r"[^a-z0-9]+", " ", article["title"].lower()).strip()
+            if normalized in seen_titles:
+                continue
+            seen_titles.add(normalized)
+            unique_items.append(article)
+
+        # RSS has no verified readership counts. Prioritize important corporate
+        # announcements, then sort by publication time (newest first).
+        priority_terms = (
+            "major order", "new order", "work order", "contract", "dividend",
+            "stock split", "bonus", "quarterly results", "financial results",
+            "acquisition", "merger", "fundraising", "capacity expansion"
+        )
+        for article in unique_items:
+            headline = article["title"].lower()
+            article["priority_score"] = sum(term in headline for term in priority_terms)
+
+        unique_items.sort(
+            key=lambda x: (x["published"], x["priority_score"]),
+            reverse=True
+        )
+        return unique_items[:3]
     except Exception:
         return []
 
@@ -195,7 +223,7 @@ def resample_ohlcv(df: pd.DataFrame, rule: str) -> pd.DataFrame:
     return out.dropna(subset=["Open"])
 
 
-def scan(index_name: str, tf: str):
+def scan(index_name: str, tf: str, atr_min_pct: float, volume_multiplier: float):
     interval, period, rule = TIMEFRAMES[tf]
     syms = load_symbols(index_name)
     rows, ok = [], 0
@@ -211,7 +239,7 @@ def scan(index_name: str, tf: str):
                 d = data[s].dropna()
                 if rule:
                     d = resample_ohlcv(d, rule)
-                res = buy_signals(d)
+                res = buy_signals(d, atr_min_pct, volume_multiplier)
                 if not res:
                     continue
                 ok += 1
@@ -224,8 +252,8 @@ def scan(index_name: str, tf: str):
 
 
 @st.cache_data(ttl=170, show_spinner=False)
-def scan_cached(index_name: str, tf: str):
-    return scan(index_name, tf)
+def scan_cached(index_name: str, tf: str, atr_min_pct: float, volume_multiplier: float):
+    return scan(index_name, tf, atr_min_pct, volume_multiplier)
 
 
 st.set_page_config(page_title="BUY Scanner", layout="wide")
@@ -239,6 +267,23 @@ if st.checkbox("Auto refresh every 3 min", value=True):
 if st.button("Scan now"):
     scan_cached.clear()
 
+st.subheader("ATR Volatility Filter")
+atr_choice = st.selectbox(
+    "Minimum ATR (14) as % of stock price",
+    ["0.25%", "0.40%", "0.50%"],
+    index=0,
+    help="Higher values select stocks with greater recent movement. Test each setting; a higher ATR does not mean a BUY signal is safer."
+)
+atr_min_pct = float(atr_choice.replace("%", ""))
+
+volume_choice = st.selectbox(
+    "Volume spike threshold",
+    ["1.5x average volume", "2x average volume"],
+    index=0,
+    help="Choose how much the latest completed candle's volume must exceed its 20-candle average."
+)
+volume_multiplier = 1.5 if volume_choice.startswith("1.5x") else 2.0
+
 st.subheader("Conditions (tick the ones you want)")
 selected = []
 cols = st.columns(2)
@@ -250,7 +295,7 @@ for i, (key, label) in enumerate(LABELS.items()):
 for tf in tfs:
     st.markdown(f"### {tf} candles")
     with st.spinner(f"Scanning {tf}..."):
-        rows, ok, total = scan_cached(index_name, tf)
+        rows, ok, total = scan_cached(index_name, tf, atr_min_pct, volume_multiplier)
     st.caption(f"yfinance data (about 15 min delayed). Received {ok} of {total} stocks.")
     if ok == 0:
         st.error("No data received. Check internet/yfinance or the NSE list download.")
@@ -275,15 +320,15 @@ for tf in tfs:
         items = news_by_symbol.get(symbol, [])
         return f'{items[0]["category"]}: {items[0]["title"]}' if items else "No Recent News"
 
-    show["Latest News (7 Days)"] = show["Symbol"].map(latest_news_title)
+    show["Top News (7 Days)"] = show["Symbol"].map(latest_news_title)
     show = show.sort_values("Conditions passed", ascending=False)
     st.dataframe(show, use_container_width=True, hide_index=True)
 
-    st.subheader("Company News & Corporate Actions — Last 7 Days")
-    st.caption("Latest news first. Sources and publication dates are shown for each item.")
+    st.subheader("Top Company News & Corporate Actions — Last 7 Days")
+    st.caption("Up to 3 unique recent headlines per stock, newest first. RSS does not provide verified readership counts; material corporate announcements are prioritized.")
     for symbol in show["Symbol"].tolist():
         items = news_by_symbol.get(symbol, [])
-        with st.expander(f"{symbol} — {len(items)} recent news item(s)"):
+        with st.expander(f"{symbol} — Top {len(items)} news item(s)"):
             if not items:
                 st.info("No Recent News found in the last 7 days.")
             else:
