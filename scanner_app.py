@@ -1,4 +1,7 @@
 import io
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 
 import numpy as np
 import pandas as pd
@@ -123,6 +126,69 @@ def load_symbols(index_name: str) -> list[str]:
     return [s.strip() + ".NS" for s in df["Symbol"]]
 
 
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_company_news(symbol: str) -> list[dict]:
+    """Fetch Google News RSS items for one NSE ticker, limited to the last 7 days."""
+    ticker = symbol.replace(".NS", "").strip()
+    query = requests.utils.quote(f'"{ticker}" NSE stock')
+    url = (
+        "https://news.google.com/rss/search?q="
+        f"{query}%20when%3A7d&hl=en-IN&gl=IN&ceid=IN%3Aen"
+    )
+    try:
+        response = requests.get(url, headers=HEADERS, timeout=12)
+        response.raise_for_status()
+        root = ET.fromstring(response.content)
+        cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+        items = []
+        for item in root.findall(".//item"):
+            title = item.findtext("title", default="").strip()
+            link = item.findtext("link", default="").strip()
+            pub_text = item.findtext("pubDate", default="").strip()
+            source_node = item.find("source")
+            source = source_node.text.strip() if source_node is not None and source_node.text else "Google News"
+            if not title or not link or not pub_text:
+                continue
+            try:
+                published = parsedate_to_datetime(pub_text)
+                if published.tzinfo is None:
+                    published = published.replace(tzinfo=timezone.utc)
+                published = published.astimezone(timezone.utc)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if published < cutoff:
+                continue
+
+            text = title.lower()
+            if any(word in text for word in ("dividend", "interim dividend", "final dividend")):
+                category = "Dividend"
+            elif any(word in text for word in ("stock split", "share split", "sub-division", "subdivision")):
+                category = "Stock Split"
+            elif any(word in text for word in ("bonus share", "bonus issue")):
+                category = "Bonus"
+            elif any(word in text for word in ("quarterly results", "financial results", " Q1 ", " Q2 ", " Q3 ", " Q4 ", "earnings")):
+                category = "Results"
+            elif any(word in text for word in ("order", "contract", "project", "work order")):
+                category = "Order / Contract"
+            else:
+                category = "Other News"
+
+            items.append({
+                "title": title,
+                "link": link,
+                "source": source,
+                "published": published,
+                "date": published.astimezone().strftime("%d %b %Y, %I:%M %p"),
+                "category": category,
+            })
+        items.sort(key=lambda x: x["published"], reverse=True)
+        return items
+    except Exception:
+        return []
+
+
+
 def resample_ohlcv(df: pd.DataFrame, rule: str) -> pd.DataFrame:
     out = df.resample(rule, origin="start_day").agg(
         {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
@@ -198,4 +264,33 @@ for tf in tfs:
     st.success(f"{len(hits)} BUY candidate(s)")
     show = hits[["Symbol"]].copy()
     show["Conditions passed"] = hits[selected].sum(axis=1) if selected else 0
-    st.dataframe(show.sort_values("Conditions passed", ascending=False), use_container_width=True)
+
+    # Fetch news only for stocks that passed the selected scanner conditions.
+    news_by_symbol = {}
+    with st.spinner("Loading latest 7-day company news for BUY candidates..."):
+        for symbol in show["Symbol"].tolist():
+            news_by_symbol[symbol] = fetch_company_news(symbol + ".NS")
+
+    def latest_news_title(symbol):
+        items = news_by_symbol.get(symbol, [])
+        return f'{items[0]["category"]}: {items[0]["title"]}' if items else "No Recent News"
+
+    show["Latest News (7 Days)"] = show["Symbol"].map(latest_news_title)
+    show = show.sort_values("Conditions passed", ascending=False)
+    st.dataframe(show, use_container_width=True, hide_index=True)
+
+    st.subheader("Company News & Corporate Actions — Last 7 Days")
+    st.caption("Latest news first. Sources and publication dates are shown for each item.")
+    for symbol in show["Symbol"].tolist():
+        items = news_by_symbol.get(symbol, [])
+        with st.expander(f"{symbol} — {len(items)} recent news item(s)"):
+            if not items:
+                st.info("No Recent News found in the last 7 days.")
+            else:
+                for item in items:
+                    st.markdown(
+                        f'**{item["category"]} · {item["date"]}**  \n'
+                        f'[{item["title"]}]({item["link"]})  \n'
+                        f'<small>Source: {item["source"]}</small>',
+                        unsafe_allow_html=True,
+                    )
