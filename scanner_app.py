@@ -133,19 +133,19 @@ def load_symbols(index_name: str) -> list[str]:
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def fetch_company_news(symbol: str) -> list[dict]:
-    """Fetch Google News RSS items for one NSE ticker, limited to the last 7 days."""
+def fetch_company_news(symbol: str, days: int = 7) -> list[dict]:
+    """Fetch Google News RSS items for one NSE ticker within the requested day window."""
     ticker = symbol.replace(".NS", "").strip()
     query = requests.utils.quote(f'"{ticker}" NSE stock')
     url = (
         "https://news.google.com/rss/search?q="
-        f"{query}%20when%3A7d&hl=en-IN&gl=IN&ceid=IN%3Aen"
+        f"{query}%20when%3A{int(days)}d&hl=en-IN&gl=IN&ceid=IN%3Aen"
     )
     try:
         response = requests.get(url, headers=HEADERS, timeout=12)
         response.raise_for_status()
         root = ET.fromstring(response.content)
-        cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+        cutoff = datetime.now(timezone.utc) - timedelta(days=int(days))
         items = []
         for item in root.findall(".//item"):
             title = item.findtext("title", default="").strip()
@@ -376,11 +376,17 @@ def page2_rank_signal(raw: pd.DataFrame, prev_close, volume_multiplier=1.5, atr_
         f"Volume at least {volume_multiplier:.1f}x": volume_ratio >= volume_multiplier,
     }
     score = _quality_score(checks)
-    breakout_trigger = n.Close > n.prev_high20 and volume_ratio >= volume_multiplier
-    # 100% is reserved for an actual close above resistance AND every confirmation check.
-    if breakout_trigger and all(checks.values()):
+    # Confirmed breakout uses the essential price/volume/market-structure checks.
+    # The remaining indicators contribute to Quality Score but do not hide a valid breakout.
+    breakout_trigger = (
+        n.Close > n.prev_high20
+        and volume_ratio >= 2.5
+        and n.Close > n.vwap
+        and n.ema9 > m["ema21"]
+    )
+    if breakout_trigger:
         category, rank = "CONFIRMED BREAKOUT — 100% conditions passed", 3
-    elif near_resistance and score >= 7:
+    elif near_resistance and score >= 6:
         category, rank = "NEAR BREAKOUT — high probability setup", 2
     elif score >= 5:
         category, rank = "PRE-BREAKOUT — watchlist", 1
@@ -708,13 +714,28 @@ elif page == "Page 2 — Pre-Breakout Ranking":
         scan_ranked_page.clear()
     st.info(
         "Daily change filter: +1.5% to +4.0% inclusive. Stocks already above +4% are excluded. "
-        "100% label appears only when price closes above 20-candle resistance and all confirmation checks pass. Within each stage, higher Volume/Avg appears first. Labels are condition matches, not win probabilities."
+        "100% label requires a completed candle close above 20-candle resistance, at least 2.5x volume, price above VWAP and EMA9 above EMA21. Other indicators contribute to Quality Score. Within each stage, higher Volume/Avg appears first. Labels are setup conditions, not win probabilities."
     )
     with st.spinner("Ranking NIFTY 50 stocks..."):
         records, received, total = scan_ranked_page(tf, volume_multiplier, atr_min_pct, 2)
     st.caption(f"Yahoo Finance · usable intraday data: {received}/{total}. Data may be delayed.")
     if records:
         frame = pd.DataFrame(records)
+
+        # Add only the newest headline published in the last 24 hours for each result.
+        news_cache = {}
+        for symbol in frame["Symbol"].dropna().unique():
+            articles = fetch_company_news(symbol + ".NS", days=1)
+            news_cache[symbol] = articles[0] if articles else None
+
+        frame["Latest News (1 Day)"] = frame["Symbol"].map(
+            lambda symbol: news_cache[symbol]["title"] if news_cache.get(symbol)
+            else "No news in last 24 hours"
+        )
+        frame["News URL"] = frame["Symbol"].map(
+            lambda symbol: news_cache[symbol]["link"] if news_cache.get(symbol) else ""
+        )
+
         for label in ["CONFIRMED BREAKOUT — 100% conditions passed",
                       "NEAR BREAKOUT — high probability setup",
                       "PRE-BREAKOUT — watchlist",
@@ -723,19 +744,21 @@ elif page == "Page 2 — Pre-Breakout Ranking":
             if not subset.empty:
                 st.subheader(f"{label} · {len(subset)}")
                 display_cols = [
-                    "Symbol", "Volume / Avg", "RSI", "ATR %", "Daily Change %",
-                    "CMP", "Resistance", "Distance to Resistance %",
-                    "ADX", "Quality Score", "Conditions Passed", "Conditions"
+                    "Symbol", "CMP", "Resistance", "Volume / Avg", "RSI", "ADX",
+                    "Quality Score", "Conditions Passed", "Conditions",
+                    "Latest News (1 Day)", "News URL"
                 ]
                 available_cols = [col for col in display_cols if col in subset.columns]
                 st.dataframe(
                     subset[available_cols],
                     use_container_width=True, hide_index=True,
                     column_config={
-                        "Volume / Avg": st.column_config.NumberColumn("Vol / Avg (highest first)", format="%.2fx"),
+                        "Volume / Avg": st.column_config.NumberColumn("Volume (x Avg)", format="%.2fx"),
                         "RSI": st.column_config.NumberColumn("RSI", format="%.1f"),
-                        "ATR %": st.column_config.NumberColumn("ATR %", format="%.2f"),
-                        "Daily Change %": st.column_config.NumberColumn("Day %", format="%.2f%%"),
+                        "ADX": st.column_config.NumberColumn("ADX", format="%.1f"),
+                        "CMP": st.column_config.NumberColumn("CMP", format="%.2f"),
+                        "Resistance": st.column_config.NumberColumn("Resistance", format="%.2f"),
+                        "News URL": st.column_config.LinkColumn("News link", display_text="Open"),
                     }
                 )
     else:
