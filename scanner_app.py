@@ -350,7 +350,7 @@ def _market_bias(raw: pd.DataFrame) -> dict:
 
 
 def page2_rank_signal(raw: pd.DataFrame, prev_close, volume_multiplier=1.5, atr_min_pct=0.25):
-    """Fresh / Strong / Extended BUY candidates; completed-candle calculations."""
+    """Rank pre-breakout and confirmed breakout setups using completed candles."""
     m = _market_bias(raw)
     if not m:
         return {}
@@ -358,44 +358,54 @@ def page2_rank_signal(raw: pd.DataFrame, prev_close, volume_multiplier=1.5, atr_
     change = daily_change_pct(n.Close, prev_close)
     if not daily_change_pass(change, "up"):
         return {}
+
     dist = (n.prev_high20 - n.Close) / n.prev_high20 * 100 if n.prev_high20 else np.nan
     near_resistance = -0.05 <= dist <= 3.0
-    common = {
-        "Daily change +1.5% to +4%": True,
+    volume_ratio = float(n.Volume / n.vol_avg) if n.vol_avg else 0.0
+
+    checks = {
         "Price above VWAP": n.Close > n.vwap,
         "SMA20 above SMA50": n.ma20 > n.ma50,
+        "EMA9 above EMA21": n.ema9 > m["ema21"],
+        "EMA9 rising": n.ema9 > p.ema9,
         "RSI 50–70 and rising": 50 <= n.rsi <= 70 and n.rsi > p.rsi,
         "ADX above 20": n.adx > 20,
         "+DI above -DI": n.pdi > n.mdi,
         "Bullish MACD": m["macd"] > m["macd_signal"],
-        "Near 20-candle resistance (0–3%)": near_resistance,
-        "Consolidation / higher low": n.Low >= p.Low,
-        "Bollinger squeeze / narrowing": m["bb_width"] <= m["bb_width_prev"],
         "ATR active": n.atr_pct >= atr_min_pct,
-        f"Volume at least {volume_multiplier:.1f}x": n.Volume >= volume_multiplier * n.vol_avg,
-        "EMA9 above EMA21": n.ema9 > m["ema21"],
+        f"Volume at least {volume_multiplier:.1f}x": volume_ratio >= volume_multiplier,
     }
-    breakout = n.Close > n.prev_high20 and n.Volume >= 1.5 * n.vol_avg
-    extended = n.rsi > 70 or (n.Close - n.ema9) / n.ema9 * 100 > 2.0
-    if breakout:
-        category = "BREAKOUT — 100% condition match"
-    elif near_resistance and common["EMA9 above EMA21"] and common["Price above VWAP"]:
-        category = "NEAR BREAKOUT — 98% condition match"
+    score = _quality_score(checks)
+    breakout_trigger = n.Close > n.prev_high20 and volume_ratio >= volume_multiplier
+    # 100% is reserved for an actual close above resistance AND every confirmation check.
+    if breakout_trigger and all(checks.values()):
+        category, rank = "CONFIRMED BREAKOUT — 100% conditions passed", 3
+    elif near_resistance and score >= 7:
+        category, rank = "NEAR BREAKOUT — high probability setup", 2
+    elif score >= 5:
+        category, rank = "PRE-BREAKOUT — watchlist", 1
     else:
-        category = "PRE-BREAKOUT — 95% watchlist"
-    if extended:
-        category = "EXTENDED — avoid late entry"
-    score = _quality_score(common)
+        return {}
+
+    extended = n.rsi > 70 or (n.Close - n.ema9) / n.ema9 * 100 > 2.0
+    if extended and rank != 3:
+        category, rank = "EXTENDED — avoid late entry", 0
+
+    all_passed = _quality_score(checks)
     return {
-        "Symbol": "", "Category": category, "CMP": round(float(n.Close), 2),
+        "Symbol": "", "Category": category,
+        "Volume / Avg": round(volume_ratio, 2),
+        "RSI": round(float(n.rsi), 1),
+        "ATR %": round(float(n.atr_pct), 2),
         "Daily Change %": round(float(change), 2),
+        "CMP": round(float(n.Close), 2),
         "Resistance": round(float(n.prev_high20), 2),
         "Distance to Resistance %": round(float(dist), 2),
-        "RSI": round(float(n.rsi), 1), "Volume / Avg": round(float(n.Volume / n.vol_avg), 2),
-        "ATR %": round(float(n.atr_pct), 2),
-        "Quality Score": score, "Conditions Passed": f"{score}/{len(common)}",
-        "Conditions": ", ".join(k for k, v in common.items() if v),
-        "_rank": 3 if breakout and not extended else 2 if category.startswith("NEAR") else 1 if category.startswith("PRE") else 0,
+        "ADX": round(float(n.adx), 1),
+        "Quality Score": all_passed,
+        "Conditions Passed": f"{all_passed}/{len(checks)}",
+        "Conditions": ", ".join(k for k, v in checks.items() if v),
+        "_rank": rank,
     }
 
 
@@ -487,6 +497,12 @@ def scan_ranked_page(tf: str, volume_multiplier: float, atr_min_pct: float, page
                 raw = raw.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
                 if raw.empty:
                     continue
+                if tf == "3m":
+                    # Aggregate Yahoo 1-minute data into NSE-session-aligned 3-minute candles.
+                    raw = raw.resample("3min", origin="start_day", offset="15min").agg({
+                        "Open": "first", "High": "max", "Low": "min",
+                        "Close": "last", "Adj Close": "last", "Volume": "sum"
+                    }).dropna(subset=["Open", "High", "Low", "Close", "Volume"])
                 signal = (page2_rank_signal(raw, _previous_close(day), volume_multiplier, atr_min_pct)
                           if page == 2 else
                           page3_options_signal(raw, _previous_close(day), volume_multiplier, atr_min_pct))
@@ -496,13 +512,15 @@ def scan_ranked_page(tf: str, volume_multiplier: float, atr_min_pct: float, page
                 received += 1
             except Exception:
                 continue
-    results.sort(key=lambda x: (x["_rank"], x["Quality Score"], x.get("Volume / Avg", 0)),
+    results.sort(key=lambda x: (x["_rank"], x.get("Volume / Avg", 0), x["Quality Score"]),
                  reverse=True)
     return results, received, len(symbols)
 
 
 # -------------------- PAGE 2: PRE-BREAKOUT SCANNER --------------------
 PREBREAKOUT_TIMEFRAMES = {
+    "1m": ("1m", "5d"),
+    "3m": ("1m", "5d"),  # Yahoo Finance has no native 3-minute interval; build it from 1-minute candles.
     "5m": ("5m", "5d"),
     "15m": ("15m", "10d"),
 }
@@ -690,7 +708,7 @@ elif page == "Page 2 — Pre-Breakout Ranking":
         scan_ranked_page.clear()
     st.info(
         "Daily change filter: +1.5% to +4.0% inclusive. Stocks already above +4% are excluded. "
-        "Highest condition score is shown first; labels describe setup stage, not guaranteed win probability."
+        "100% label appears only when price closes above 20-candle resistance and all confirmation checks pass. Within each stage, higher Volume/Avg appears first. Labels are condition matches, not win probabilities."
     )
     with st.spinner("Ranking NIFTY 50 stocks..."):
         records, received, total = scan_ranked_page(tf, volume_multiplier, atr_min_pct, 2)
@@ -702,7 +720,22 @@ elif page == "Page 2 — Pre-Breakout Ranking":
             subset = frame[frame["Category"] == label].copy()
             if not subset.empty:
                 st.subheader(f"{label} · {len(subset)}")
-                st.dataframe(subset.drop(columns=["_rank"]), use_container_width=True, hide_index=True)
+                display_cols = [
+                    "Symbol", "Volume / Avg", "RSI", "ATR %", "Daily Change %",
+                    "CMP", "Resistance", "Distance to Resistance %",
+                    "ADX", "Quality Score", "Conditions Passed", "Conditions"
+                ]
+                available_cols = [col for col in display_cols if col in subset.columns]
+                st.dataframe(
+                    subset[available_cols],
+                    use_container_width=True, hide_index=True,
+                    column_config={
+                        "Volume / Avg": st.column_config.NumberColumn("Vol / Avg (highest first)", format="%.2fx"),
+                        "RSI": st.column_config.NumberColumn("RSI", format="%.1f"),
+                        "ATR %": st.column_config.NumberColumn("ATR %", format="%.2f"),
+                        "Daily Change %": st.column_config.NumberColumn("Day %", format="%.2f%%"),
+                    }
+                )
     else:
         st.warning("No candidates passed the daily-change and data-quality filters. Try during market hours.")
 
