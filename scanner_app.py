@@ -316,6 +316,74 @@ def _quality_score(condition_map: dict) -> int:
     return int(sum(bool(v) for v in condition_map.values()))
 
 
+def _supertrend_direction(data: pd.DataFrame, period: int = 10, multiplier: float = 3.0) -> str:
+    """Return the latest Supertrend direction using ATR(10) and multiplier 3."""
+    if data is None or len(data) < period + 2:
+        return "N/A"
+    high, low, close = data["High"], data["Low"], data["Close"]
+    prev_close = close.shift(1)
+    tr = pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
+    midpoint = (high + low) / 2
+    basic_upper = midpoint + multiplier * atr
+    basic_lower = midpoint - multiplier * atr
+    final_upper = basic_upper.copy()
+    final_lower = basic_lower.copy()
+    direction = pd.Series(index=data.index, dtype="object")
+    for i in range(1, len(data)):
+        if pd.isna(basic_upper.iloc[i]) or pd.isna(basic_lower.iloc[i]):
+            continue
+        prev_fu, prev_fl = final_upper.iloc[i - 1], final_lower.iloc[i - 1]
+        if pd.notna(prev_fu) and (basic_upper.iloc[i] < prev_fu or close.iloc[i - 1] > prev_fu):
+            final_upper.iloc[i] = basic_upper.iloc[i]
+        elif pd.notna(prev_fu):
+            final_upper.iloc[i] = prev_fu
+        if pd.notna(prev_fl) and (basic_lower.iloc[i] > prev_fl or close.iloc[i - 1] < prev_fl):
+            final_lower.iloc[i] = basic_lower.iloc[i]
+        elif pd.notna(prev_fl):
+            final_lower.iloc[i] = prev_fl
+        prev_direction = direction.iloc[i - 1]
+        if prev_direction == "UP":
+            direction.iloc[i] = "DOWN" if close.iloc[i] < final_lower.iloc[i] else "UP"
+        elif prev_direction == "DOWN":
+            direction.iloc[i] = "UP" if close.iloc[i] > final_upper.iloc[i] else "DOWN"
+        else:
+            direction.iloc[i] = "UP" if close.iloc[i] >= midpoint.iloc[i] else "DOWN"
+    last = direction.iloc[-1]
+    return last if last in ("UP", "DOWN") else "N/A"
+
+
+def _orb_status(raw: pd.DataFrame, last_close: float) -> str:
+    """15-minute opening-range status for the latest trading session."""
+    if raw is None or raw.empty:
+        return "N/A"
+    try:
+        idx = pd.DatetimeIndex(raw.index)
+        if idx.tz is None:
+            idx = idx.tz_localize("UTC").tz_convert(IST)
+        else:
+            idx = idx.tz_convert(IST)
+        session = raw.copy()
+        session.index = idx
+        latest_day = idx[-1].date()
+        session = session[session.index.date == latest_day]
+        opening = session[(session.index.time >= datetime.strptime("09:15", "%H:%M").time()) &
+                          (session.index.time < datetime.strptime("09:30", "%H:%M").time())]
+        if opening.empty:
+            return "N/A"
+        orb_high = float(opening["High"].max())
+        orb_low = float(opening["Low"].min())
+        if last_close > orb_high:
+            return "BREAKOUT"
+        if last_close < orb_low:
+            return "BREAKDOWN"
+        if last_close >= orb_high * 0.995:
+            return "NEAR HIGH"
+        return "WAIT"
+    except Exception:
+        return "N/A"
+
+
 def _market_bias(raw: pd.DataFrame) -> dict:
     """Indicators for completed candles only; shared by the two new scanners."""
     if raw is None or raw.empty or len(raw) < 80:
@@ -346,6 +414,7 @@ def _market_bias(raw: pd.DataFrame) -> dict:
         "bb_width_prev": float((upper.iloc[-2] - lower.iloc[-2]) / mid.iloc[-2] * 100)
             if pd.notna(upper.iloc[-2]) and pd.notna(lower.iloc[-2]) and mid.iloc[-2] else np.nan,
         "prev_low20": float(d["Low"].shift(1).rolling(20).min().iloc[-1]),
+        "supertrend": _supertrend_direction(d, period=10, multiplier=3.0),
     }
 
 
@@ -407,6 +476,8 @@ def page2_rank_signal(raw: pd.DataFrame, prev_close, volume_multiplier=1.5, atr_
         "CMP": round(float(n.Close), 2),
         "Resistance": round(float(n.prev_high20), 2),
         "Distance to Resistance %": round(float(dist), 2),
+        "ORB": _orb_status(raw, float(n.Close)),
+        "Supertrend": m["supertrend"],
         "ADX": round(float(n.adx), 1),
         "Quality Score": all_passed,
         "Conditions Passed": f"{all_passed}/{len(checks)}",
@@ -889,9 +960,9 @@ elif page == "Page 2 — Pre-Breakout Ranking":
             if not subset.empty:
                 st.subheader(f"{label} · {len(subset)}")
                 display_cols = [
-                    "Symbol", "CMP", "Resistance", "Volume / Avg", "RSI", "ADX",
-                    "Quality Score", "Conditions Passed", "Conditions",
-                    "Latest News (1 Day)", "News URL"
+                    "Symbol", "CMP", "Resistance", "Volume / Avg", "ORB", "Supertrend",
+                    "Daily Change %", "RSI", "ADX", "Quality Score", "Conditions Passed",
+                    "Conditions", "Latest News (1 Day)", "News URL"
                 ]
                 available_cols = [col for col in display_cols if col in subset.columns]
                 st.dataframe(
