@@ -632,9 +632,23 @@ def btst_daily_signal(raw: pd.DataFrame, volume_multiplier: float = 1.5):
     # Do not drop the latest row: during NSE hours it represents today's developing session.
     ind = add_indicators(d)
     ind["ema21"] = ind["Close"].ewm(span=21, adjust=False).mean()
+    # MACD (12, 26, 9)
+    ind["macd"] = ind["Close"].ewm(span=12, adjust=False).mean() - ind["Close"].ewm(span=26, adjust=False).mean()
+    ind["macd_signal"] = ind["macd"].ewm(span=9, adjust=False).mean()
+    # Money Flow Index (14)
+    typical = (ind["High"] + ind["Low"] + ind["Close"]) / 3
+    raw_flow = typical * ind["Volume"]
+    direction = typical.diff()
+    positive_flow = raw_flow.where(direction > 0, 0.0).rolling(14).sum()
+    negative_flow = raw_flow.where(direction < 0, 0.0).rolling(14).sum()
+    money_ratio = positive_flow / negative_flow.replace(0, np.nan)
+    ind["mfi"] = 100 - (100 / (1 + money_ratio))
+    ind.loc[(negative_flow == 0) & (positive_flow > 0), "mfi"] = 100.0
+    ind.loc[(positive_flow == 0) & (negative_flow > 0), "mfi"] = 0.0
     n, prev = ind.iloc[-1], ind.iloc[-2]
     required = [n.Close, n.High, n.Low, n.Volume, n.ema9, n.ema21, n.ma20, n.ma50,
                 n.rsi, n.adx, n.pdi, n.mdi, n.vol_avg, n.prev_high20,
+                n.macd, n.macd_signal, n.mfi, prev.mfi, prev.macd,
                 prev.ema9, prev.ema21]
     if any(pd.isna(x) for x in required) or n.vol_avg <= 0 or n.prev_high20 <= 0:
         return {}
@@ -642,7 +656,13 @@ def btst_daily_signal(raw: pd.DataFrame, volume_multiplier: float = 1.5):
     mas = [float(n.ema9), float(n.ema21), float(n.ma20), float(n.ma50)]
     ma_spread_pct = (max(mas) - min(mas)) / float(n.Close) * 100
     ma_compressed = ma_spread_pct <= 2.5
+    ma_spread_series = (ind[["ema9", "ema21", "ma20", "ma50"]].max(axis=1) -
+                        ind[["ema9", "ema21", "ma20", "ma50"]].min(axis=1)) / ind["Close"] * 100
+    recent_compression = bool((ma_spread_series.iloc[-11:-1] <= 2.5).any())
     ma_turning_up = (n.ema9 > prev.ema9 and n.ema21 > prev.ema21)
+    macd_bullish = n.macd > n.macd_signal
+    macd_improving = n.macd > prev.macd
+    mfi_rising = n.mfi > prev.mfi
     base_high = float(d["High"].iloc[-11:-1].max())
     base_low = float(d["Low"].iloc[-11:-1].min())
     base_range_pct = (base_high - base_low) / base_low * 100 if base_low > 0 else 999
@@ -663,6 +683,8 @@ def btst_daily_signal(raw: pd.DataFrame, volume_multiplier: float = 1.5):
         "Near 20-day resistance (within 3%)": 0 <= distance_to_resistance <= 3.0,
         "RSI 50–68": 50 <= n.rsi <= 68,
         "Volume at least 1.0x average": volume_ratio >= 1.0,
+        "MACD bullish or improving": macd_bullish or macd_improving,
+        "MFI above 50 and rising": n.mfi > 50 and mfi_rising,
     }
     early_core = all(early_checks[k] for k in (
         "EMA9 / EMA21 / SMA20 / SMA50 compressed (≤2.5%)",
@@ -671,12 +693,15 @@ def btst_daily_signal(raw: pd.DataFrame, volume_multiplier: float = 1.5):
         "Near 20-day resistance (within 3%)"))
 
     confirmed_checks = {
+        "Recent MA compression before bullish expansion": recent_compression,
         "Close above previous 20-day resistance": n.Close > resistance,
         f"Volume at least {volume_multiplier:.1f}x average": volume_ratio >= volume_multiplier,
         "EMA9 > EMA21": n.ema9 > n.ema21,
         "EMA21 > SMA20": n.ema21 > n.ma20,
         "SMA20 > SMA50": n.ma20 > n.ma50,
         "RSI 55–72": 55 <= n.rsi <= 72,
+        "MACD bullish": macd_bullish,
+        "MFI above 60 and rising": n.mfi > 60 and mfi_rising,
         "ADX above 20 and +DI > -DI": n.adx > 20 and n.pdi > n.mdi,
         "Strong daily close (top 30% of candle)": close_strength >= 0.70,
     }
@@ -696,6 +721,9 @@ def btst_daily_signal(raw: pd.DataFrame, volume_multiplier: float = 1.5):
         "Daily Change %": round(float(daily_change), 2),
         "Volume / Avg": round(volume_ratio, 2),
         "RSI": round(float(n.rsi), 1), "ADX": round(float(n.adx), 1),
+        "MACD": round(float(n.macd), 3), "MACD Signal": round(float(n.macd_signal), 3),
+        "MFI": round(float(n.mfi), 1),
+        "Recent Compression": "Yes" if recent_compression else "No",
         "MA Compression %": round(float(ma_spread_pct), 2),
         "Base Range %": round(float(base_range_pct), 2),
         "Quality Score": int(sum(checks.values())),
@@ -875,6 +903,9 @@ elif page == "Page 2 — Pre-Breakout Ranking":
                         "ADX": st.column_config.NumberColumn("ADX", format="%.1f"),
                         "CMP": st.column_config.NumberColumn("CMP", format="%.2f"),
                         "Resistance": st.column_config.NumberColumn("Resistance", format="%.2f"),
+                        "MFI": st.column_config.NumberColumn("MFI", format="%.1f"),
+                        "MACD": st.column_config.NumberColumn("MACD", format="%.3f"),
+                        "MACD Signal": st.column_config.NumberColumn("MACD Signal", format="%.3f"),
                         "News URL": st.column_config.LinkColumn("News link", display_text="Open"),
                     }
                 )
@@ -932,9 +963,10 @@ else:
     if st.button("Scan Page 4 now", key="p4_scan"):
         scan_btst.clear()
     st.info(
-        "DARK GREEN: completed breakout above 20-day resistance with selected volume, bullish MA stack, "
-        "RSI/ADX and strong candle close. LIGHT GREEN: circled-chart style EMA/SMA compression, "
-        "10-session base formation, upward MA turn and price near resistance. No Watch category. "
+        "DARK GREEN: completed breakout above 20-day resistance, recent circled-style MA compression "
+        "followed by bullish expansion, selected volume, bullish MA stack, MACD, MFI, RSI/ADX and strong close. "
+        "LIGHT GREEN: EMA/SMA compression, 10-session base formation, upward MA turn, MACD improving "
+        "and MFI above 50 and rising near resistance. No Watch category. "
         "A live daily candle can change before market close; these are screening setups, not guaranteed BTST outcomes."
     )
     with st.spinner("Scanning NIFTY 50 daily charts for BTST setups..."):
@@ -963,6 +995,9 @@ else:
                         "Volume / Avg": st.column_config.NumberColumn("Volume (x Avg)", format="%.2fx"),
                         "CMP": st.column_config.NumberColumn("CMP", format="%.2f"),
                         "Resistance": st.column_config.NumberColumn("Resistance", format="%.2f"),
+                        "MFI": st.column_config.NumberColumn("MFI", format="%.1f"),
+                        "MACD": st.column_config.NumberColumn("MACD", format="%.3f"),
+                        "MACD Signal": st.column_config.NumberColumn("MACD Signal", format="%.3f"),
                         "News URL": st.column_config.LinkColumn("News link", display_text="Open"),
                     }
                 )
