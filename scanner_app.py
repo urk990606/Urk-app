@@ -621,11 +621,128 @@ def scan_prebreakout(tf: str, volume_multiplier: float, atr_min_pct: float):
 
 
 
+# -------------------- PAGE 4: BTST SCANNER --------------------
+def btst_daily_signal(raw: pd.DataFrame, volume_multiplier: float = 1.5):
+    """Daily BTST setup using the latest available daily candle (may still be forming)."""
+    if raw is None or raw.empty or len(raw) < 65:
+        return {}
+    d = raw.dropna(subset=["Open", "High", "Low", "Close", "Volume"]).copy()
+    if len(d) < 60:
+        return {}
+    # Do not drop the latest row: during NSE hours it represents today's developing session.
+    ind = add_indicators(d)
+    ind["ema21"] = ind["Close"].ewm(span=21, adjust=False).mean()
+    n, prev = ind.iloc[-1], ind.iloc[-2]
+    required = [n.Close, n.High, n.Low, n.Volume, n.ema9, n.ema21, n.ma20, n.ma50,
+                n.rsi, n.adx, n.pdi, n.mdi, n.vol_avg, n.prev_high20,
+                prev.ema9, prev.ema21]
+    if any(pd.isna(x) for x in required) or n.vol_avg <= 0 or n.prev_high20 <= 0:
+        return {}
+
+    mas = [float(n.ema9), float(n.ema21), float(n.ma20), float(n.ma50)]
+    ma_spread_pct = (max(mas) - min(mas)) / float(n.Close) * 100
+    ma_compressed = ma_spread_pct <= 2.5
+    ma_turning_up = (n.ema9 > prev.ema9 and n.ema21 > prev.ema21)
+    base_high = float(d["High"].iloc[-11:-1].max())
+    base_low = float(d["Low"].iloc[-11:-1].min())
+    base_range_pct = (base_high - base_low) / base_low * 100 if base_low > 0 else 999
+    base_formed = base_range_pct <= 7.0
+    resistance = float(n.prev_high20)
+    distance_to_resistance = (resistance - float(n.Close)) / resistance * 100
+    volume_ratio = float(n.Volume / n.vol_avg)
+    close_strength = (float(n.Close) - float(n.Low)) / max(float(n.High) - float(n.Low), 1e-9)
+    daily_change = (float(n.Close) / float(prev.Close) - 1) * 100 if prev.Close else 0.0
+
+    # Circled chart pattern: four moving averages tighten together under/near price,
+    # the base contracts, and short averages begin curling upward toward resistance.
+    early_checks = {
+        "EMA9 / EMA21 / SMA20 / SMA50 compressed (≤2.5%)": ma_compressed,
+        "Base formation (last 10 sessions ≤7% range)": base_formed,
+        "EMA9 and EMA21 turning upward": ma_turning_up,
+        "Price above EMA9": n.Close > n.ema9,
+        "Near 20-day resistance (within 3%)": 0 <= distance_to_resistance <= 3.0,
+        "RSI 50–68": 50 <= n.rsi <= 68,
+        "Volume at least 1.0x average": volume_ratio >= 1.0,
+    }
+    early_core = all(early_checks[k] for k in (
+        "EMA9 / EMA21 / SMA20 / SMA50 compressed (≤2.5%)",
+        "Base formation (last 10 sessions ≤7% range)",
+        "EMA9 and EMA21 turning upward",
+        "Near 20-day resistance (within 3%)"))
+
+    confirmed_checks = {
+        "Close above previous 20-day resistance": n.Close > resistance,
+        f"Volume at least {volume_multiplier:.1f}x average": volume_ratio >= volume_multiplier,
+        "EMA9 > EMA21": n.ema9 > n.ema21,
+        "EMA21 > SMA20": n.ema21 > n.ma20,
+        "SMA20 > SMA50": n.ma20 > n.ma50,
+        "RSI 55–72": 55 <= n.rsi <= 72,
+        "ADX above 20 and +DI > -DI": n.adx > 20 and n.pdi > n.mdi,
+        "Strong daily close (top 30% of candle)": close_strength >= 0.70,
+    }
+    confirmed = all(confirmed_checks.values())
+    if confirmed:
+        category, checks, rank = "DARK GREEN — CONFIRMED BTST", confirmed_checks, 2
+    elif early_core and sum(early_checks.values()) >= 5:
+        category, checks, rank = "LIGHT GREEN — EARLY BTST (MA COMPRESSION)", early_checks, 1
+    else:
+        return {}
+
+    return {
+        "Symbol": "", "Category": category,
+        "CMP": round(float(n.Close), 2),
+        "Resistance": round(resistance, 2),
+        "Distance to Resistance %": round(float(distance_to_resistance), 2),
+        "Daily Change %": round(float(daily_change), 2),
+        "Volume / Avg": round(volume_ratio, 2),
+        "RSI": round(float(n.rsi), 1), "ADX": round(float(n.adx), 1),
+        "MA Compression %": round(float(ma_spread_pct), 2),
+        "Base Range %": round(float(base_range_pct), 2),
+        "Quality Score": int(sum(checks.values())),
+        "Conditions Passed": f"{sum(checks.values())}/{len(checks)}",
+        "Conditions": ", ".join(k for k, v in checks.items() if v),
+        "_rank": rank,
+    }
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def scan_btst(volume_multiplier: float):
+    symbols = load_symbols("Nifty 50")
+    results, received = [], 0
+    for start in range(0, len(symbols), 25):
+        batch = symbols[start:start + 25]
+        try:
+            daily = yf.download(batch, interval="1d", period="1y", group_by="ticker",
+                                progress=False, auto_adjust=False, threads=True)
+        except Exception:
+            continue
+        for ticker in batch:
+            try:
+                frame = _extract_ticker_frame(daily, ticker, len(batch))
+                signal = btst_daily_signal(frame, volume_multiplier)
+                if signal:
+                    signal["Symbol"] = ticker.replace(".NS", "")
+                    results.append(signal)
+                if not frame.empty:
+                    received += 1
+            except Exception:
+                continue
+    # A symbol is assigned to exactly one tier: confirmed takes priority over early.
+    unique = {}
+    for row in results:
+        old = unique.get(row["Symbol"])
+        if old is None or row["_rank"] > old["_rank"]:
+            unique[row["Symbol"]] = row
+    results = list(unique.values())
+    results.sort(key=lambda x: (x["_rank"], x["Quality Score"], x["Volume / Avg"]), reverse=True)
+    return results, received, len(symbols)
+
+
 st.set_page_config(page_title="URK BUY + Breakout Scanner", layout="wide")
 st.title("URK Scanner")
 page = st.radio(
     "Select Scanner Page",
-    ["Page 1 — URK BUY Scanner", "Page 2 — Pre-Breakout Ranking", "Page 3 — Options Breakout"],
+    ["Page 1 — URK BUY Scanner", "Page 2 — Pre-Breakout Ranking", "Page 3 — Options Breakout", "Page 4 — BTST Scanner"],
     horizontal=True, key="scanner_page"
 )
 
@@ -769,7 +886,7 @@ elif page == "Page 2 — Pre-Breakout Ranking":
             "range and minimum setup score. Try 5m/15m or check during NSE market hours."
         )
 
-else:
+elif page == "Page 3 — Options Breakout":
     st.title("URK Page 3 — Options Breakout Scanner")
     st.caption("NIFTY 50 underlying stocks · Yahoo Finance first · CE/PE directional watchlist")
     c1, c2, c3 = st.columns(3)
@@ -803,3 +920,55 @@ else:
             st.dataframe(frame.drop(columns=["_rank"]), use_container_width=True, hide_index=True)
     else:
         st.warning("No CE/PE directional candidates passed the filters at this scan.")
+
+
+else:
+    st.title("URK Page 4 — BTST Scanner")
+    st.caption("NIFTY 50 · Daily candles · Yahoo Finance · latest daily candle may still be forming during market hours")
+    volume_choice = st.selectbox("Confirmed BTST minimum volume", ["1.5x", "2.0x"], index=1, key="p4_vol")
+    volume_multiplier = float(volume_choice.replace("x", ""))
+    if st.checkbox("Auto refresh every 5 min", value=True, key="p4_auto"):
+        st_autorefresh(interval=300000, key="p4_refresh")
+    if st.button("Scan Page 4 now", key="p4_scan"):
+        scan_btst.clear()
+    st.info(
+        "DARK GREEN: completed breakout above 20-day resistance with selected volume, bullish MA stack, "
+        "RSI/ADX and strong candle close. LIGHT GREEN: circled-chart style EMA/SMA compression, "
+        "10-session base formation, upward MA turn and price near resistance. No Watch category. "
+        "A live daily candle can change before market close; these are screening setups, not guaranteed BTST outcomes."
+    )
+    with st.spinner("Scanning NIFTY 50 daily charts for BTST setups..."):
+        records, received, total = scan_btst(volume_multiplier)
+    st.caption(f"Yahoo Finance daily data · usable data: {received}/{total}. Data may be delayed.")
+    if records:
+        frame = pd.DataFrame(records)
+        news_cache = {}
+        for symbol in frame["Symbol"].dropna().unique():
+            articles = fetch_company_news(symbol + ".NS", days=1)
+            news_cache[symbol] = articles[0] if articles else None
+        frame["Latest News (1 Day)"] = frame["Symbol"].map(
+            lambda symbol: news_cache[symbol]["title"] if news_cache.get(symbol) else "No news in last 24 hours"
+        )
+        frame["News URL"] = frame["Symbol"].map(
+            lambda symbol: news_cache[symbol]["link"] if news_cache.get(symbol) else ""
+        )
+        for label in ["DARK GREEN — CONFIRMED BTST", "LIGHT GREEN — EARLY BTST (MA COMPRESSION)"]:
+            subset = frame[frame["Category"] == label].copy()
+            if not subset.empty:
+                st.subheader(f"{label} · {len(subset)}")
+                st.dataframe(
+                    subset.drop(columns=["_rank", "Category"]),
+                    use_container_width=True, hide_index=True,
+                    column_config={
+                        "Volume / Avg": st.column_config.NumberColumn("Volume (x Avg)", format="%.2fx"),
+                        "CMP": st.column_config.NumberColumn("CMP", format="%.2f"),
+                        "Resistance": st.column_config.NumberColumn("Resistance", format="%.2f"),
+                        "News URL": st.column_config.LinkColumn("News link", display_text="Open"),
+                    }
+                )
+    else:
+        st.warning(
+            f"No BTST stocks matched the two Page 4 categories. Usable daily data: {received}/{total}. "
+            "Only Dark Green confirmed and Light Green early MA-compression setups are displayed; "
+            "all other stocks are excluded."
+        )
