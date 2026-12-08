@@ -715,8 +715,10 @@ elif page == "Page 2 — Pre-Breakout Ranking":
     st.caption(f"Yahoo Finance · usable intraday data: {received}/{total}. Data may be delayed.")
     if records:
         frame = pd.DataFrame(records)
-        for label in ["BREAKOUT — 100% condition match", "NEAR BREAKOUT — 98% condition match",
-                      "PRE-BREAKOUT — 95% watchlist", "EXTENDED — avoid late entry"]:
+        for label in ["CONFIRMED BREAKOUT — 100% conditions passed",
+                      "NEAR BREAKOUT — high probability setup",
+                      "PRE-BREAKOUT — watchlist",
+                      "EXTENDED — avoid late entry"]:
             subset = frame[frame["Category"] == label].copy()
             if not subset.empty:
                 st.subheader(f"{label} · {len(subset)}")
@@ -737,7 +739,12 @@ elif page == "Page 2 — Pre-Breakout Ranking":
                     }
                 )
     else:
-        st.warning("No candidates passed the daily-change and data-quality filters. Try during market hours.")
+        st.warning(
+            f"No candidates passed the Page 2 filters. Usable data: {received}/{total} stocks. "
+            "If usable data is 0, Yahoo Finance did not return intraday candles. "
+            "If usable data is above 0, no stocks currently meet the +1.5% to +4% daily-change "
+            "range and minimum setup score. Try 5m/15m or check during NSE market hours."
+        )
 
 else:
     st.title("URK Page 3 — Options Breakout Scanner")
