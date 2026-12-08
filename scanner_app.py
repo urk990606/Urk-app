@@ -2,6 +2,7 @@ import io
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from email.utils import parsedate_to_datetime
 
 import numpy as np
@@ -258,6 +259,248 @@ def scan_cached(index_name: str, tf: str, atr_min_pct: float, volume_multiplier:
 
 
 
+
+
+# -------------------- SHARED PAGE 2 / PAGE 3 HELPERS --------------------
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def _extract_ticker_frame(downloaded: pd.DataFrame, ticker: str, batch_size: int) -> pd.DataFrame:
+    """Handle yfinance's single- and multi-ticker column layouts."""
+    if downloaded is None or downloaded.empty:
+        return pd.DataFrame()
+    if isinstance(downloaded.columns, pd.MultiIndex):
+        try:
+            return downloaded[ticker].copy()
+        except Exception:
+            try:
+                return downloaded.xs(ticker, axis=1, level=1).copy()
+            except Exception:
+                return pd.DataFrame()
+    return downloaded.copy() if batch_size == 1 else pd.DataFrame()
+
+
+def _previous_close(daily: pd.DataFrame):
+    """Return the previous trading session close, excluding today's daily candle."""
+    if daily is None or daily.empty or "Close" not in daily:
+        return None
+    d = daily.dropna(subset=["Close"]).copy()
+    if d.empty:
+        return None
+    today_ist = datetime.now(IST).date()
+    try:
+        last_date = pd.Timestamp(d.index[-1]).date()
+        if last_date >= today_ist and len(d) >= 2:
+            return float(d["Close"].iloc[-2])
+        return float(d["Close"].iloc[-1])
+    except Exception:
+        return float(d["Close"].iloc[-2]) if len(d) >= 2 else None
+
+
+def daily_change_pct(current_price: float, previous_close: float):
+    if previous_close is None or previous_close <= 0:
+        return None
+    return (float(current_price) / float(previous_close) - 1.0) * 100.0
+
+
+def daily_change_pass(change_pct, direction="up"):
+    """Page 2 and bullish CE candidates: +1.5% to +4%; bearish PE: -4% to -1.5%."""
+    if change_pct is None:
+        return False
+    if direction == "down":
+        return -4.0 <= change_pct <= -1.5
+    return 1.5 <= change_pct <= 4.0
+
+
+def _quality_score(condition_map: dict) -> int:
+    return int(sum(bool(v) for v in condition_map.values()))
+
+
+def _market_bias(raw: pd.DataFrame) -> dict:
+    """Indicators for completed candles only; shared by the two new scanners."""
+    if raw is None or raw.empty or len(raw) < 80:
+        return {}
+    d = add_indicators(raw.iloc[:-1].copy())
+    if len(d) < 55:
+        return {}
+    c = d["Close"]
+    e21 = c.ewm(span=21, adjust=False).mean()
+    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    macd_signal = macd.ewm(span=9, adjust=False).mean()
+    mid = c.rolling(20).mean()
+    sd = c.rolling(20).std()
+    upper, lower = mid + 2 * sd, mid - 2 * sd
+    now, prev = d.iloc[-1], d.iloc[-2]
+    needed = [now.Close, now.ma20, now.ma50, now.ema9, now.vwap, now.rsi,
+              now.adx, now.pdi, now.mdi, now.atr, now.atr_pct, now.vol_avg,
+              now.prev_high20, prev.ema9, prev.atr, prev.adx,
+              macd.iloc[-1], macd_signal.iloc[-1], upper.iloc[-1], lower.iloc[-1]]
+    if any(pd.isna(x) for x in needed) or now.vol_avg <= 0:
+        return {}
+    return {
+        "data": d, "now": now, "prev": prev,
+        "ema21": float(e21.iloc[-1]),
+        "macd": float(macd.iloc[-1]), "macd_signal": float(macd_signal.iloc[-1]),
+        "bb_upper": float(upper.iloc[-1]), "bb_lower": float(lower.iloc[-1]),
+        "bb_width": float((upper.iloc[-1] - lower.iloc[-1]) / mid.iloc[-1] * 100),
+        "bb_width_prev": float((upper.iloc[-2] - lower.iloc[-2]) / mid.iloc[-2] * 100)
+            if pd.notna(upper.iloc[-2]) and pd.notna(lower.iloc[-2]) and mid.iloc[-2] else np.nan,
+        "prev_low20": float(d["Low"].shift(1).rolling(20).min().iloc[-1]),
+    }
+
+
+def page2_rank_signal(raw: pd.DataFrame, prev_close, volume_multiplier=1.5, atr_min_pct=0.25):
+    """Fresh / Strong / Extended BUY candidates; completed-candle calculations."""
+    m = _market_bias(raw)
+    if not m:
+        return {}
+    n, p = m["now"], m["prev"]
+    change = daily_change_pct(n.Close, prev_close)
+    if not daily_change_pass(change, "up"):
+        return {}
+    dist = (n.prev_high20 - n.Close) / n.prev_high20 * 100 if n.prev_high20 else np.nan
+    near_resistance = -0.05 <= dist <= 3.0
+    common = {
+        "Daily change +1.5% to +4%": True,
+        "Price above VWAP": n.Close > n.vwap,
+        "SMA20 above SMA50": n.ma20 > n.ma50,
+        "RSI 50–70 and rising": 50 <= n.rsi <= 70 and n.rsi > p.rsi,
+        "ADX above 20": n.adx > 20,
+        "+DI above -DI": n.pdi > n.mdi,
+        "Bullish MACD": m["macd"] > m["macd_signal"],
+        "Near 20-candle resistance (0–3%)": near_resistance,
+        "Consolidation / higher low": n.Low >= p.Low,
+        "Bollinger squeeze / narrowing": m["bb_width"] <= m["bb_width_prev"],
+        "ATR active": n.atr_pct >= atr_min_pct,
+        f"Volume at least {volume_multiplier:.1f}x": n.Volume >= volume_multiplier * n.vol_avg,
+        "EMA9 above EMA21": n.ema9 > m["ema21"],
+    }
+    breakout = n.Close > n.prev_high20 and n.Volume >= 1.5 * n.vol_avg
+    extended = n.rsi > 70 or (n.Close - n.ema9) / n.ema9 * 100 > 2.0
+    if breakout:
+        category = "BREAKOUT — 100% condition match"
+    elif near_resistance and common["EMA9 above EMA21"] and common["Price above VWAP"]:
+        category = "NEAR BREAKOUT — 98% condition match"
+    else:
+        category = "PRE-BREAKOUT — 95% watchlist"
+    if extended:
+        category = "EXTENDED — avoid late entry"
+    score = _quality_score(common)
+    return {
+        "Symbol": "", "Category": category, "CMP": round(float(n.Close), 2),
+        "Daily Change %": round(float(change), 2),
+        "Resistance": round(float(n.prev_high20), 2),
+        "Distance to Resistance %": round(float(dist), 2),
+        "RSI": round(float(n.rsi), 1), "Volume / Avg": round(float(n.Volume / n.vol_avg), 2),
+        "ATR %": round(float(n.atr_pct), 2),
+        "Quality Score": score, "Conditions Passed": f"{score}/{len(common)}",
+        "Conditions": ", ".join(k for k, v in common.items() if v),
+        "_rank": 3 if breakout and not extended else 2 if category.startswith("NEAR") else 1 if category.startswith("PRE") else 0,
+    }
+
+
+def page3_options_signal(raw: pd.DataFrame, prev_close, volume_multiplier=1.5, atr_min_pct=0.25):
+    """Underlying-stock directional setup for CE/PE watch; does not read option-chain OI."""
+    m = _market_bias(raw)
+    if not m:
+        return {}
+    n, p = m["now"], m["prev"]
+    change = daily_change_pct(n.Close, prev_close)
+    if change is None:
+        return {}
+    bullish = daily_change_pass(change, "up")
+    bearish = daily_change_pass(change, "down")
+    if not (bullish or bearish):
+        return {}
+    is_ce = bullish
+    if is_ce:
+        checks = {
+            "Daily change +1.5% to +4%": True,
+            "Price above VWAP": n.Close > n.vwap,
+            "SMA20 above SMA50": n.ma20 > n.ma50,
+            "EMA9 above EMA21": n.ema9 > m["ema21"],
+            "EMA9 rising": n.ema9 > p.ema9,
+            "Bullish MACD": m["macd"] > m["macd_signal"],
+            "RSI 55–70 and rising": 55 <= n.rsi <= 70 and n.rsi > p.rsi,
+            "ADX above 20 and +DI > -DI": n.adx > 20 and n.pdi > n.mdi,
+            "Volume spike": n.Volume >= volume_multiplier * n.vol_avg,
+            "ATR active and rising": n.atr_pct >= atr_min_pct and n.atr > p.atr,
+            "Resistance breakout / near high": n.Close >= n.prev_high20 * 0.998,
+            "Higher high": n.High > p.High,
+        }
+        direction = "CE BUY"
+    else:
+        checks = {
+            "Daily change -1.5% to -4%": True,
+            "Price below VWAP": n.Close < n.vwap,
+            "SMA20 below SMA50": n.ma20 < n.ma50,
+            "EMA9 below EMA21": n.ema9 < m["ema21"],
+            "EMA9 falling": n.ema9 < p.ema9,
+            "Bearish MACD": m["macd"] < m["macd_signal"],
+            "RSI 30–45 and falling": 30 <= n.rsi <= 45 and n.rsi < p.rsi,
+            "ADX above 20 and -DI > +DI": n.adx > 20 and n.mdi > n.pdi,
+            "Volume spike": n.Volume >= volume_multiplier * n.vol_avg,
+            "ATR active and rising": n.atr_pct >= atr_min_pct and n.atr > p.atr,
+            "Support breakdown": n.Close < m["prev_low20"],
+            "Lower low": n.Low < p.Low,
+        }
+        direction = "PE BUY"
+    score = _quality_score(checks)
+    # Priority tiers are condition-count tiers, not statistical win probabilities.
+    if score == len(checks):
+        tier, rank = "CONFIRMED — all conditions", 3
+    elif score >= len(checks) - 1:
+        tier, rank = "NEAR — high condition match", 2
+    elif score >= len(checks) - 3:
+        tier, rank = "PRE — watchlist", 1
+    else:
+        return {}
+    return {
+        "Symbol": "", "Option Side": direction, "Tier": tier,
+        "CMP": round(float(n.Close), 2), "Daily Change %": round(float(change), 2),
+        "RSI": round(float(n.rsi), 1), "Volume / Avg": round(float(n.Volume / n.vol_avg), 2),
+        "ATR %": round(float(n.atr_pct), 2),
+        "Quality Score": score, "Conditions Passed": f"{score}/{len(checks)}",
+        "Conditions": ", ".join(k for k, v in checks.items() if v),
+        "_rank": rank,
+    }
+
+
+@st.cache_data(ttl=170, show_spinner=False)
+def scan_ranked_page(tf: str, volume_multiplier: float, atr_min_pct: float, page: int):
+    interval, period = PREBREAKOUT_TIMEFRAMES[tf]
+    symbols = load_symbols("Nifty 50")
+    results, received = [], 0
+    for start in range(0, len(symbols), 25):
+        batch = symbols[start:start + 25]
+        try:
+            intraday = yf.download(batch, interval=interval, period=period, group_by="ticker",
+                                   progress=False, auto_adjust=False, threads=True)
+            daily = yf.download(batch, interval="1d", period="5d", group_by="ticker",
+                                progress=False, auto_adjust=False, threads=True)
+        except Exception:
+            continue
+        for ticker in batch:
+            try:
+                raw = _extract_ticker_frame(intraday, ticker, len(batch))
+                day = _extract_ticker_frame(daily, ticker, len(batch))
+                raw = raw.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+                if raw.empty:
+                    continue
+                signal = (page2_rank_signal(raw, _previous_close(day), volume_multiplier, atr_min_pct)
+                          if page == 2 else
+                          page3_options_signal(raw, _previous_close(day), volume_multiplier, atr_min_pct))
+                if signal:
+                    signal["Symbol"] = ticker.replace(".NS", "")
+                    results.append(signal)
+                received += 1
+            except Exception:
+                continue
+    results.sort(key=lambda x: (x["_rank"], x["Quality Score"], x.get("Volume / Avg", 0)),
+                 reverse=True)
+    return results, received, len(symbols)
+
+
 # -------------------- PAGE 2: PRE-BREAKOUT SCANNER --------------------
 PREBREAKOUT_TIMEFRAMES = {
     "5m": ("5m", "5d"),
@@ -353,9 +596,14 @@ def scan_prebreakout(tf: str, volume_multiplier: float, atr_min_pct: float):
 
 
 
-st.set_page_config(page_title="URK BUY + Pre-Breakout Scanner", layout="wide")
+
+st.set_page_config(page_title="URK BUY + Breakout Scanner", layout="wide")
 st.title("URK Scanner")
-page = st.radio("Select Scanner Page", ["Page 1 — URK BUY Scanner", "Page 2 — Pre-Breakout Scanner"], horizontal=True, key="scanner_page")
+page = st.radio(
+    "Select Scanner Page",
+    ["Page 1 — URK BUY Scanner", "Page 2 — Pre-Breakout Ranking", "Page 3 — Options Breakout"],
+    horizontal=True, key="scanner_page"
+)
 
 if page == "Page 1 — URK BUY Scanner":
     st.title("BUY Scanner (Momentum + Reversal)")
@@ -370,21 +618,14 @@ if page == "Page 1 — URK BUY Scanner":
 
     st.subheader("ATR Volatility Filter")
     atr_choice = st.selectbox(
-        "Minimum ATR (14) as % of stock price",
-        ["0.25%", "0.40%", "0.50%"],
-        index=0,
-        help="Higher values select stocks with greater recent movement. Test each setting; a higher ATR does not mean a BUY signal is safer."
+        "Minimum ATR (14) as % of stock price", ["0.25%", "0.40%", "0.50%"],
+        index=0, help="Higher values select stocks with greater recent movement."
     )
     atr_min_pct = float(atr_choice.replace("%", ""))
-
     volume_choice = st.selectbox(
-        "Volume spike threshold",
-        ["1.5x average volume", "2x average volume"],
-        index=0,
-        help="Choose how much the latest completed candle's volume must exceed its 20-candle average."
+        "Volume spike threshold", ["1.5x average volume", "2x average volume"], index=0
     )
     volume_multiplier = 1.5 if volume_choice.startswith("1.5x") else 2.0
-
     st.subheader("Conditions (tick the ones you want)")
     selected = []
     cols = st.columns(2)
@@ -392,7 +633,6 @@ if page == "Page 1 — URK BUY Scanner":
         if cols[i % 2].checkbox(label, value=key in STRATEGIES[strategy],
                                 key=f"c_{strategy}_{key}"):
             selected.append(key)
-
     for tf in tfs:
         st.markdown(f"### {tf} candles")
         with st.spinner(f"Scanning {tf}..."):
@@ -407,26 +647,20 @@ if page == "Page 1 — URK BUY Scanner":
         if hits.empty:
             st.info("No stock matches. Untick one or two conditions.")
             continue
-        st.success(f"{len(hits)} BUY candidate(s)")
         show = hits[["Symbol"]].copy()
         show["Conditions passed"] = hits[selected].sum(axis=1) if selected else 0
-
-        # Fetch news only for stocks that passed the selected scanner conditions.
         news_by_symbol = {}
         with st.spinner("Loading latest 7-day company news for BUY candidates..."):
             for symbol in show["Symbol"].tolist():
                 news_by_symbol[symbol] = fetch_company_news(symbol + ".NS")
-
-        def latest_news_title(symbol):
-            items = news_by_symbol.get(symbol, [])
-            return f'{items[0]["category"]}: {items[0]["title"]}' if items else "No Recent News"
-
-        show["Top News (7 Days)"] = show["Symbol"].map(latest_news_title)
+        show["Top News (7 Days)"] = show["Symbol"].map(
+            lambda symbol: f'{news_by_symbol[symbol][0]["category"]}: {news_by_symbol[symbol][0]["title"]}'
+            if news_by_symbol.get(symbol) else "No Recent News"
+        )
         show = show.sort_values("Conditions passed", ascending=False)
         st.dataframe(show, use_container_width=True, hide_index=True)
-
         st.subheader("Top Company News & Corporate Actions — Last 7 Days")
-        st.caption("Up to 3 unique recent headlines per stock, newest first. RSS does not provide verified readership counts; material corporate announcements are prioritized.")
+        st.caption("Up to 3 unique recent headlines per stock, newest first.")
         for symbol in show["Symbol"].tolist():
             items = news_by_symbol.get(symbol, [])
             with st.expander(f"{symbol} — Top {len(items)} news item(s)"):
@@ -441,46 +675,68 @@ if page == "Page 1 — URK BUY Scanner":
                             unsafe_allow_html=True,
                         )
 
-else:
-    st.title("URK Pre-Breakout Scanner")
-    st.caption("Separate scanner page · NIFTY 50 · Yahoo Finance data (may be delayed)")
-    p1, p2, p3 = st.columns(3)
-    tf_choice = p1.multiselect("Timeframes", list(PREBREAKOUT_TIMEFRAMES), default=["5m", "15m"], key="pre_tf")
-    early_volume = p2.selectbox("Pre-Breakout volume", ["1.2x", "1.5x"], index=0, key="pre_vol")
-    atr_choice2 = p3.selectbox("Minimum ATR %", ["0.25", "0.40", "0.50"], index=0, key="pre_atr")
-    early_mult = float(early_volume.replace("x", ""))
-    atr_min2 = float(atr_choice2)
-    if st.checkbox("Auto refresh every 3 min", value=True, key="pre_auto"):
-        st_autorefresh(interval=180000, key="pre_auto_refresh")
-    if st.button("Scan Pre-Breakout now", key="pre_scan_now"):
-        scan_prebreakout.clear()
-
-    st.info("Pre-Breakout requires the completed candle to remain below the previous 20-candle high and within 0.5% of it. Confirmed Momentum requires a completed close above that high. These are screening signals, not trade instructions.")
-    for tf in tf_choice:
-        st.markdown(f"## {tf} scan")
-        with st.spinner(f"Scanning NIFTY 50 on {tf}..."):
-            records, received, total = scan_prebreakout(tf, early_mult, atr_min2)
-        st.caption(f"Yahoo Finance · received usable data for {received} of {total} symbols. Intraday data can be delayed or unavailable.")
-        if not records:
-            st.warning("No usable data or no indicators available for this timeframe. Try again during market hours.")
-            continue
+elif page == "Page 2 — Pre-Breakout Ranking":
+    st.title("URK Page 2 — Pre-Breakout / High-Quality BUY Ranking")
+    st.caption("NIFTY 50 · Yahoo Finance · completed candles only")
+    c1, c2, c3 = st.columns(3)
+    tf = c1.selectbox("Timeframe", list(PREBREAKOUT_TIMEFRAMES), index=0, key="p2_tf")
+    vol = c2.selectbox("Minimum volume", ["1.5x", "2.0x"], index=0, key="p2_vol")
+    atr = c3.selectbox("Minimum ATR %", ["0.25", "0.40", "0.50"], index=0, key="p2_atr")
+    volume_multiplier = float(vol.replace("x", ""))
+    atr_min_pct = float(atr)
+    if st.checkbox("Auto refresh every 3 min", value=True, key="p2_auto"):
+        st_autorefresh(interval=180000, key="p2_refresh")
+    if st.button("Scan Page 2 now", key="p2_scan"):
+        scan_ranked_page.clear()
+    st.info(
+        "Daily change filter: +1.5% to +4.0% inclusive. Stocks already above +4% are excluded. "
+        "Highest condition score is shown first; labels describe setup stage, not guaranteed win probability."
+    )
+    with st.spinner("Ranking NIFTY 50 stocks..."):
+        records, received, total = scan_ranked_page(tf, volume_multiplier, atr_min_pct, 2)
+    st.caption(f"Yahoo Finance · usable intraday data: {received}/{total}. Data may be delayed.")
+    if records:
         frame = pd.DataFrame(records)
-        early = frame[frame["Pre-Breakout"]].copy()
-        confirmed = frame[frame["Confirmed Momentum"]].copy()
+        for label in ["BREAKOUT — 100% condition match", "NEAR BREAKOUT — 98% condition match",
+                      "PRE-BREAKOUT — 95% watchlist", "EXTENDED — avoid late entry"]:
+            subset = frame[frame["Category"] == label].copy()
+            if not subset.empty:
+                st.subheader(f"{label} · {len(subset)}")
+                st.dataframe(subset.drop(columns=["_rank"]), use_container_width=True, hide_index=True)
+    else:
+        st.warning("No candidates passed the daily-change and data-quality filters. Try during market hours.")
 
-        st.subheader(f"Pre-Breakout — {len(early)} stock(s)")
-        if early.empty:
-            st.info("No Pre-Breakout candidates at this scan.")
-        else:
-            early = early.sort_values(["Pre conditions passed", "Distance to breakout %"], ascending=[False, True])
-            st.dataframe(early[["Symbol", "CMP", "Previous 20 High", "Distance to breakout %", "RSI", "Volume / Avg", "ATR %", "Pre conditions passed", "Pre conditions"]], use_container_width=True, hide_index=True)
-
-        st.subheader(f"Confirmed Momentum — {len(confirmed)} stock(s)")
-        if confirmed.empty:
-            st.info("No Confirmed Momentum candidates at this scan.")
-        else:
-            confirmed = confirmed.sort_values("Confirmed conditions passed", ascending=False)
-            st.dataframe(confirmed[["Symbol", "CMP", "Previous 20 High", "RSI", "Volume / Avg", "ATR %", "Confirmed conditions passed", "Confirmed conditions"]], use_container_width=True, hide_index=True)
-
-        with st.expander(f"All scanned NIFTY 50 stocks — {tf}"):
-            st.dataframe(frame[["Symbol", "CMP", "Pre-Breakout", "Pre conditions passed", "Confirmed Momentum", "Confirmed conditions passed"]].sort_values("Symbol"), use_container_width=True, hide_index=True)
+else:
+    st.title("URK Page 3 — Options Breakout Scanner")
+    st.caption("NIFTY 50 underlying stocks · Yahoo Finance first · CE/PE directional watchlist")
+    c1, c2, c3 = st.columns(3)
+    tf = c1.selectbox("Timeframe", list(PREBREAKOUT_TIMEFRAMES), index=0, key="p3_tf")
+    vol = c2.selectbox("Minimum volume", ["1.5x", "2.0x"], index=0, key="p3_vol")
+    atr = c3.selectbox("Minimum ATR %", ["0.25", "0.40", "0.50"], index=0, key="p3_atr")
+    volume_multiplier = float(vol.replace("x", ""))
+    atr_min_pct = float(atr)
+    if st.checkbox("Auto refresh every 3 min", value=True, key="p3_auto"):
+        st_autorefresh(interval=180000, key="p3_refresh")
+    if st.button("Scan Page 3 now", key="p3_scan"):
+        scan_ranked_page.clear()
+    st.info(
+        "CE BUY setups use bullish underlying conditions and +1.5% to +4.0% daily change. "
+        "PE BUY setups use inverse bearish conditions and -1.5% to -4.0% daily change. "
+        "This YFinance version does not yet read option-chain premium, Change in OI, OI, PCR or option volume; "
+        "check F&O eligibility and the actual CE/PE contract before any trade."
+    )
+    with st.spinner("Scanning NIFTY 50 underlying stocks..."):
+        records, received, total = scan_ranked_page(tf, volume_multiplier, atr_min_pct, 3)
+    st.caption(f"Yahoo Finance · usable intraday data: {received}/{total}. Data may be delayed.")
+    if records:
+        frame = pd.DataFrame(records)
+        for side in ["CE BUY", "PE BUY"]:
+            subset = frame[frame["Option Side"] == side].copy()
+            if not subset.empty:
+                st.subheader(f"{side} candidates · {len(subset)}")
+                subset = subset.sort_values(["_rank", "Quality Score", "Volume / Avg"], ascending=False)
+                st.dataframe(subset.drop(columns=["_rank"]), use_container_width=True, hide_index=True)
+        with st.expander("All ranked Page 3 candidates"):
+            st.dataframe(frame.drop(columns=["_rank"]), use_container_width=True, hide_index=True)
+    else:
+        st.warning("No CE/PE directional candidates passed the filters at this scan.")
