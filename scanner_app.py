@@ -425,8 +425,7 @@ def page2_rank_signal(raw: pd.DataFrame, prev_close, volume_multiplier=1.5, atr_
         return {}
     n, p = m["now"], m["prev"]
     change = daily_change_pct(n.Close, prev_close)
-    # Page 2 daily change filter: +0.5% to +4.0% inclusive.
-    if change is None or not (0.5 <= change <= 4.0):
+    if not daily_change_pass(change, "up"):
         return {}
 
     dist = (n.prev_high20 - n.Close) / n.prev_high20 * 100 if n.prev_high20 else np.nan
@@ -597,8 +596,8 @@ def scan_ranked_page(tf: str, volume_multiplier: float, atr_min_pct: float, page
 
 # -------------------- PAGE 2: PRE-BREAKOUT SCANNER --------------------
 PREBREAKOUT_TIMEFRAMES = {
-    "1m": ("1m", "5d"),
-    "3m": ("1m", "5d"),  # Yahoo Finance has no native 3-minute interval; build it from 1-minute candles.
+    # 1-minute option removed from the UI; 3m is still aggregated from 1m source candles.
+    "3m": ("1m", "5d"),
     "5m": ("5m", "5d"),
     "15m": ("15m", "10d"),
 }
@@ -930,14 +929,21 @@ elif page == "Page 2 — Pre-Breakout Ranking":
     if st.button("Scan Page 2 now", key="p2_scan"):
         scan_ranked_page.clear()
     st.info(
-        "Daily change filter: +0.5% to +4.0% inclusive. Stocks already above +4% are excluded. "
-        "100% label requires a completed candle close above 20-candle resistance, at least 2.5x volume, price above VWAP and EMA9 above EMA21. Other indicators contribute to Quality Score. Within each stage, higher Volume/Avg appears first. Labels are setup conditions, not win probabilities."
+        "Daily change filter: +1.5% to +4.0% inclusive. Stocks already above +4% are excluded. "
+        "100% label requires a completed candle close above 20-candle resistance, at least 2.5x volume, price above VWAP and EMA9 above EMA21. Other indicators contribute to Quality Score. Within each stage, higher Volume/Avg appears first. Existing Volume/Avg values of 3.00x or higher colour the stock name green; no volume calculation is changed. CE BUY from Page 3 is marked beside the stock name. Labels are setup conditions, not win probabilities."
     )
-    with st.spinner("Ranking NIFTY 50 stocks..."):
+    with st.spinner("Ranking NIFTY 50 stocks and checking Page 3 CE BUY signals..."):
         records, received, total = scan_ranked_page(tf, volume_multiplier, atr_min_pct, 2)
+        # Use Page 3's exact CE signal logic, with the same timeframe and scanner settings.
+        ce_records, _, _ = scan_ranked_page(tf, volume_multiplier, atr_min_pct, 3)
     st.caption(f"Yahoo Finance · usable intraday data: {received}/{total}. Data may be delayed.")
     if records:
         frame = pd.DataFrame(records)
+        ce_buy_symbols = {
+            row.get("Symbol") for row in ce_records
+            if row.get("Option Side") == "CE BUY" and row.get("Symbol")
+        }
+        frame["CE BUY"] = frame["Symbol"].isin(ce_buy_symbols)
 
         # Add only the newest headline published in the last 24 hours for each result.
         news_cache = {}
@@ -966,8 +972,23 @@ elif page == "Page 2 — Pre-Breakout Ranking":
                     "Conditions", "Latest News (1 Day)", "News URL"
                 ]
                 available_cols = [col for col in display_cols if col in subset.columns]
+                # Keep the existing Volume / Avg calculation unchanged. Only colour the
+                # stock-name cell green when that existing ratio is 3.00x or higher.
+                subset["Symbol"] = subset.apply(
+                    lambda row: f"{row['Symbol']}  🟢 CE BUY" if row.get("CE BUY", False)
+                    else row["Symbol"], axis=1
+                )
+                styled = subset[available_cols].style.apply(
+                    lambda row: [
+                        "color: #16a34a; font-weight: 700"
+                        if col == "Symbol" and pd.notna(row.get("Volume / Avg"))
+                        and float(row.get("Volume / Avg")) >= 3.0
+                        else ""
+                        for col in row.index
+                    ], axis=1
+                )
                 st.dataframe(
-                    subset[available_cols],
+                    styled,
                     use_container_width=True, hide_index=True,
                     column_config={
                         "Volume / Avg": st.column_config.NumberColumn("Volume (x Avg)", format="%.2fx"),
@@ -985,7 +1006,7 @@ elif page == "Page 2 — Pre-Breakout Ranking":
         st.warning(
             f"No candidates passed the Page 2 filters. Usable data: {received}/{total} stocks. "
             "If usable data is 0, Yahoo Finance did not return intraday candles. "
-            "If usable data is above 0, no stocks currently meet the +0.5% to +4% daily-change "
+            "If usable data is above 0, no stocks currently meet the +1.5% to +4% daily-change "
             "range and minimum setup score. Try 5m/15m or check during NSE market hours."
         )
 
