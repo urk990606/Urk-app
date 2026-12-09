@@ -304,12 +304,12 @@ def daily_change_pct(current_price: float, previous_close: float):
 
 
 def daily_change_pass(change_pct, direction="up"):
-    """Page 2 and bullish CE candidates: +1.5% to +4%; bearish PE: -4% to -1.5%."""
+    """Page 2 and bullish CE candidates: +0.5% to +4%; bearish PE: -4% to -0.5%."""
     if change_pct is None:
         return False
     if direction == "down":
-        return -4.0 <= change_pct <= -1.5
-    return 1.5 <= change_pct <= 4.0
+        return -4.0 <= change_pct <= -0.5
+    return 0.5 <= change_pct <= 4.0
 
 
 def _quality_score(condition_map: dict) -> int:
@@ -502,7 +502,7 @@ def page3_options_signal(raw: pd.DataFrame, prev_close, volume_multiplier=1.5, a
     is_ce = bullish
     if is_ce:
         checks = {
-            "Daily change +1.5% to +4%": True,
+            "Daily change +0.5% to +4%": True,
             "Price above VWAP": n.Close > n.vwap,
             "SMA20 above SMA50": n.ma20 > n.ma50,
             "EMA9 above EMA21": n.ema9 > m["ema21"],
@@ -518,7 +518,7 @@ def page3_options_signal(raw: pd.DataFrame, prev_close, volume_multiplier=1.5, a
         direction = "CE BUY"
     else:
         checks = {
-            "Daily change -1.5% to -4%": True,
+            "Daily change -0.5% to -4%": True,
             "Price below VWAP": n.Close < n.vwap,
             "SMA20 below SMA50": n.ma20 < n.ma50,
             "EMA9 below EMA21": n.ema9 < m["ema21"],
@@ -929,7 +929,7 @@ elif page == "Page 2 — Pre-Breakout Ranking":
     if st.button("Scan Page 2 now", key="p2_scan"):
         scan_ranked_page.clear()
     st.info(
-        "Daily change filter: +1.5% to +4.0% inclusive. Stocks already above +4% are excluded. "
+        "Daily change filter: +0.5% to +4.0% inclusive. Stocks already above +4% are excluded. "
         "100% label requires a completed candle close above 20-candle resistance, at least 2.5x volume, price above VWAP and EMA9 above EMA21. Other indicators contribute to Quality Score. Within each stage, higher Volume/Avg appears first. Existing Volume/Avg values of 3.00x or higher colour the stock name green; no volume calculation is changed. CE BUY from Page 3 is marked beside the stock name. Labels are setup conditions, not win probabilities."
     )
     with st.spinner("Ranking NIFTY 50 stocks and checking Page 3 CE BUY signals..."):
@@ -1006,7 +1006,7 @@ elif page == "Page 2 — Pre-Breakout Ranking":
         st.warning(
             f"No candidates passed the Page 2 filters. Usable data: {received}/{total} stocks. "
             "If usable data is 0, Yahoo Finance did not return intraday candles. "
-            "If usable data is above 0, no stocks currently meet the +1.5% to +4% daily-change "
+            "If usable data is above 0, no stocks currently meet the +0.5% to +4% daily-change "
             "range and minimum setup score. Try 5m/15m or check during NSE market hours."
         )
 
@@ -1024,8 +1024,8 @@ elif page == "Page 3 — Options Breakout":
     if st.button("Scan Page 3 now", key="p3_scan"):
         scan_ranked_page.clear()
     st.info(
-        "CE BUY setups use bullish underlying conditions and +1.5% to +4.0% daily change. "
-        "PE BUY setups use inverse bearish conditions and -1.5% to -4.0% daily change. "
+        "CE BUY setups use bullish underlying conditions and +0.5% to +4.0% daily change. "
+        "PE BUY setups use inverse bearish conditions and -0.5% to -4.0% daily change. "
         "This YFinance version does not yet read option-chain premium, Change in OI, OI, PCR or option volume; "
         "check F&O eligibility and the actual CE/PE contract before any trade."
     )
