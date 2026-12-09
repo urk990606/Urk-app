@@ -553,6 +553,41 @@ def page3_options_signal(raw: pd.DataFrame, prev_close, volume_multiplier=1.5, a
     }
 
 
+def _remember_page2_timeframe():
+    """Keep Page 2 timeframe when its selectbox is temporarily unmounted."""
+    st.session_state["p2_tf_saved"] = st.session_state["p2_tf"]
+
+
+def _add_page2_volume_momentum(records: list[dict], tf: str) -> list[dict]:
+    """Compare each stock's existing Volume / Avg ratio with its previous Page 2 scan."""
+    snapshots = st.session_state.get("p2_vm_snapshots", {})
+    previous = snapshots.get(tf, {})
+    current = {}
+    output = []
+    for original in records:
+        row = dict(original)
+        symbol = row.get("Symbol", "")
+        ratio = row.get("Volume / Avg")
+        if symbol and ratio is not None and pd.notna(ratio):
+            ratio = float(ratio)
+            current[symbol] = ratio
+            old_ratio = previous.get(symbol)
+            if old_ratio is None:
+                row["VM"] = "—"
+            elif ratio > float(old_ratio):
+                row["VM"] = "↑ Increasing"
+            elif ratio < float(old_ratio):
+                row["VM"] = "↓ Decreasing"
+            else:
+                row["VM"] = "→ Stable"
+        else:
+            row["VM"] = "—"
+        output.append(row)
+    snapshots[tf] = current
+    st.session_state["p2_vm_snapshots"] = snapshots
+    return output
+
+
 @st.cache_data(ttl=170, show_spinner=False)
 def scan_ranked_page(tf: str, volume_multiplier: float, atr_min_pct: float, page: int):
     interval, period = PREBREAKOUT_TIMEFRAMES[tf]
@@ -845,6 +880,11 @@ page = st.radio(
     horizontal=True, key="scanner_page"
 )
 
+def _column_resize_hint():
+    """Explain Streamlit's built-in manual column resizing for result tables."""
+    st.caption("Column width: drag the right edge of any column heading left or right to adjust it manually.")
+
+
 if page == "Page 1 — URK BUY Scanner":
     st.title("BUY Scanner (Momentum + Reversal)")
     strategy = st.radio("Strategy", list(STRATEGIES), horizontal=True)
@@ -898,6 +938,7 @@ if page == "Page 1 — URK BUY Scanner":
             if news_by_symbol.get(symbol) else "No Recent News"
         )
         show = show.sort_values("Conditions passed", ascending=False)
+        _column_resize_hint()
         st.dataframe(show, use_container_width=True, hide_index=True)
         st.subheader("Top Company News & Corporate Actions — Last 7 Days")
         st.caption("Up to 3 unique recent headlines per stock, newest first.")
@@ -919,7 +960,15 @@ elif page == "Page 2 — Pre-Breakout Ranking":
     st.title("URK Page 2 — Pre-Breakout / High-Quality BUY Ranking")
     st.caption("NIFTY 50 · Yahoo Finance · completed candles only")
     c1, c2, c3 = st.columns(3)
-    tf = c1.selectbox("Timeframe", list(PREBREAKOUT_TIMEFRAMES), index=0, key="p2_tf")
+    p2_timeframes = list(PREBREAKOUT_TIMEFRAMES)
+    if "p2_tf" not in st.session_state:
+        st.session_state["p2_tf"] = st.session_state.get("p2_tf_saved", "3m")
+    saved_tf = st.session_state.get("p2_tf_saved", "3m")
+    tf = c1.selectbox(
+        "Timeframe", p2_timeframes, index=p2_timeframes.index(saved_tf),
+        key="p2_tf", on_change=_remember_page2_timeframe
+    )
+    st.session_state["p2_tf_saved"] = tf
     vol = c2.selectbox("Minimum volume", ["1.5x", "2.0x"], index=0, key="p2_vol")
     atr = c3.selectbox("Minimum ATR %", ["0.25", "0.40", "0.50"], index=0, key="p2_atr")
     volume_multiplier = float(vol.replace("x", ""))
@@ -934,6 +983,7 @@ elif page == "Page 2 — Pre-Breakout Ranking":
     )
     with st.spinner("Ranking NIFTY 50 stocks and checking Page 3 CE BUY signals..."):
         records, received, total = scan_ranked_page(tf, volume_multiplier, atr_min_pct, 2)
+        records = _add_page2_volume_momentum(records, tf)
         # Use Page 3's exact CE signal logic, with the same timeframe and scanner settings.
         ce_records, _, _ = scan_ranked_page(tf, volume_multiplier, atr_min_pct, 3)
     st.caption(f"Yahoo Finance · usable intraday data: {received}/{total}. Data may be delayed.")
@@ -967,7 +1017,7 @@ elif page == "Page 2 — Pre-Breakout Ranking":
             if not subset.empty:
                 st.subheader(f"{label} · {len(subset)}")
                 display_cols = [
-                    "Symbol", "CMP", "Resistance", "Volume / Avg", "ORB", "Supertrend",
+                    "Symbol", "CMP", "Resistance", "Volume / Avg", "VM", "ORB", "Supertrend",
                     "Daily Change %", "RSI", "ADX", "Quality Score", "Conditions Passed",
                     "Conditions", "Latest News (1 Day)", "News URL"
                 ]
@@ -987,6 +1037,7 @@ elif page == "Page 2 — Pre-Breakout Ranking":
                         for col in row.index
                     ], axis=1
                 )
+                _column_resize_hint()
                 st.dataframe(
                     styled,
                     use_container_width=True, hide_index=True,
@@ -1039,8 +1090,10 @@ elif page == "Page 3 — Options Breakout":
             if not subset.empty:
                 st.subheader(f"{side} candidates · {len(subset)}")
                 subset = subset.sort_values(["_rank", "Quality Score", "Volume / Avg"], ascending=False)
+                _column_resize_hint()
                 st.dataframe(subset.drop(columns=["_rank"]), use_container_width=True, hide_index=True)
         with st.expander("All ranked Page 3 candidates"):
+            _column_resize_hint()
             st.dataframe(frame.drop(columns=["_rank"]), use_container_width=True, hide_index=True)
     else:
         st.warning("No CE/PE directional candidates passed the filters at this scan.")
@@ -1081,6 +1134,7 @@ else:
             subset = frame[frame["Category"] == label].copy()
             if not subset.empty:
                 st.subheader(f"{label} · {len(subset)}")
+                _column_resize_hint()
                 st.dataframe(
                     subset.drop(columns=["_rank", "Category"]),
                     use_container_width=True, hide_index=True,
