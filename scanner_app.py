@@ -346,7 +346,7 @@ def scan_sma_crossover(index_name: str, tf: str):
                 results.append({
                     "Symbol": ticker.replace(".NS", ""),
                     "Signal": signal,
-                    "Volume": int(now.Volume),
+                    "Volume (x Avg)": round(float(now.Volume / now.vol_avg), 2) if pd.notna(now.vol_avg) and float(now.vol_avg) > 0 else None,
                     "RSI": round(float(now.rsi), 1),
                     "Supertrend": supertrend,
                     "ORB": orb_state,
@@ -1210,6 +1210,30 @@ if page == "Page 1 — SMA 20/50 Crossover":
     st.caption(f"Yahoo Finance intraday data may be delayed · usable stocks: {received}/{total}")
 
     if records:
+        # VM compares the Volume (x Avg) ratio with the previous scan for this timeframe.
+        vm_snapshots = st.session_state.get("p1_vm_snapshots", {})
+        previous_vm = vm_snapshots.get(cross_tf, {})
+        current_vm = {}
+        for row in records:
+            symbol = row.get("Symbol", "")
+            ratio = row.get("Volume (x Avg)")
+            if symbol and ratio is not None and pd.notna(ratio):
+                ratio = float(ratio)
+                current_vm[symbol] = ratio
+                old_ratio = previous_vm.get(symbol)
+                if old_ratio is None:
+                    row["VM"] = "—"
+                elif ratio > float(old_ratio):
+                    row["VM"] = "↑ Increasing"
+                elif ratio < float(old_ratio):
+                    row["VM"] = "↓ Decreasing"
+                else:
+                    row["VM"] = "→ Stable"
+            else:
+                row["VM"] = "—"
+        vm_snapshots[cross_tf] = current_vm
+        st.session_state["p1_vm_snapshots"] = vm_snapshots
+
         result = pd.DataFrame(records)
         _column_resize_hint()
 
@@ -1221,6 +1245,12 @@ if page == "Page 1 — SMA 20/50 Crossover":
                         "background-color:#00c853;color:#001b0a;font-weight:800;"
                         if value == "BULLISH" else
                         "background-color:#e31b23;color:#ffffff;font-weight:800;"
+                    )
+                elif column.name == "VM":
+                    styles.append(
+                        "color:#00e640;font-weight:800;" if "Increasing" in str(value)
+                        else "color:#ff3b30;font-weight:800;" if "Decreasing" in str(value)
+                        else "color:#f8fafc;font-weight:700;"
                     )
                 elif column.name == "Supertrend":
                     styles.append(
@@ -1247,7 +1277,8 @@ if page == "Page 1 — SMA 20/50 Crossover":
             column_config={
                 "Symbol": st.column_config.TextColumn("Symbol"),
                 "Signal": st.column_config.TextColumn("Signal"),
-                "Volume": st.column_config.NumberColumn(f"Volume ({cross_tf})", format="%d"),
+                "Volume (x Avg)": st.column_config.NumberColumn(f"Volume (x Avg) ({cross_tf})", format="%.2fx"),
+                "VM": st.column_config.TextColumn("VM"),
                 "RSI": st.column_config.NumberColumn(f"RSI ({cross_tf})", format="%.1f"),
                 "Supertrend": st.column_config.TextColumn(f"Supertrend ({cross_tf})"),
                 "ORB": st.column_config.TextColumn(f"ORB ({cross_tf})"),
