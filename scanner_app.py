@@ -257,6 +257,70 @@ def scan_cached(index_name: str, tf: str, atr_min_pct: float, volume_multiplier:
     return scan(index_name, tf, atr_min_pct, volume_multiplier)
 
 
+# -------------------- PAGE 1: SMA 20 / SMA 50 CROSSOVER SCANNER --------------------
+@st.cache_data(ttl=50, show_spinner=False)
+def scan_sma_crossover(index_name: str, tf: str):
+    """Find bullish/bearish SMA20-SMA50 crosses on the latest completed candle."""
+    interval, period, rule = TIMEFRAMES[tf]
+    symbols = load_symbols(index_name)
+    results, received = [], 0
+
+    for start in range(0, len(symbols), 40):
+        batch = symbols[start:start + 40]
+        try:
+            downloaded = yf.download(
+                batch, interval=interval, period=period, group_by="ticker",
+                progress=False, auto_adjust=False, threads=True
+            )
+        except Exception:
+            continue
+
+        for ticker in batch:
+            try:
+                frame = _extract_ticker_frame(downloaded, ticker, len(batch))
+                frame = frame.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+                if rule:
+                    frame = resample_ohlcv(frame, rule)
+                # Ignore the currently-forming candle; evaluate only completed candles.
+                if len(frame) < 55:
+                    continue
+                completed = add_indicators(frame.iloc[:-1].copy())
+                if len(completed) < 51:
+                    continue
+                now, prev = completed.iloc[-1], completed.iloc[-2]
+                required = [now.Close, now.ma20, now.ma50, now.ema9, now.vwap,
+                            now.rsi, now.atr_pct, now.Volume, now.vol_avg,
+                            prev.ma20, prev.ma50]
+                if any(pd.isna(value) for value in required):
+                    continue
+
+                received += 1
+                signal = None
+                if prev.ma20 <= prev.ma50 and now.ma20 > now.ma50:
+                    signal = "BUY"
+                elif prev.ma20 >= prev.ma50 and now.ma20 < now.ma50:
+                    signal = "SELL"
+                if signal:
+                    results.append({
+                        "Symbol": ticker.replace(".NS", ""),
+                        "Signal": signal,
+                        "CMP": round(float(now.Close), 2),
+                        "RSI": round(float(now.rsi), 1),
+                        "EMA9": round(float(now.ema9), 2),
+                        "VWAP": round(float(now.vwap), 2),
+                        "Volume": int(now.Volume),
+                        "Volume / Avg": round(float(now.Volume / now.vol_avg), 2)
+                            if now.vol_avg and now.vol_avg > 0 else None,
+                        "ATR %": round(float(now.atr_pct), 2),
+                    })
+            except Exception:
+                continue
+
+    results.sort(key=lambda row: (row["Signal"] != "BUY", row["Symbol"]))
+    return results, received, len(symbols)
+
+
+
 
 
 
@@ -1135,6 +1199,51 @@ if page == "Page 1 — URK BUY Scanner":
                             f'<small>Source: {item["source"]}</small>',
                             unsafe_allow_html=True,
                         )
+
+    st.divider()
+    st.title("SMA 20 / SMA 50 Crossover Scanner")
+    st.subheader("SMA 20 / SMA 50 Crossover Signals")
+    st.caption("Signal is generated only when SMA20 crosses SMA50 on a completed candle. Other values are display-only.")
+
+    c1, c2 = st.columns(2)
+    cross_index_name = c1.selectbox("Index", ["Nifty 50", "Nifty 100", "Nifty 200"], index=2, key="p1_cross_index")
+    cross_tfs = c2.multiselect("Timeframes", list(TIMEFRAMES), default=["5m"], key="p1_cross_timeframes")
+
+    if st.checkbox("Auto refresh every 1 min", value=True, key="p1_cross_auto"):
+        st_autorefresh(interval=60000, key="p1_cross_refresh")
+
+    if st.button("Scan Page 1 now", key="p1_cross_scan"):
+        scan_sma_crossover.clear()
+
+    st.info("BUY = SMA20 crosses above SMA50. SELL = SMA20 crosses below SMA50. No other indicator is used to create the signal.")
+
+    if not cross_tfs:
+        st.warning("Select at least one timeframe.")
+    for cross_tf in cross_tfs:
+        st.markdown(f"### {cross_tf} candles")
+        with st.spinner(f"Checking SMA20/SMA50 crossover on {tf}..."):
+            records, received, total = scan_sma_crossover(cross_index_name, cross_tf)
+        st.caption(f"Yahoo Finance intraday data (may be delayed) · usable stocks: {received}/{total}")
+        if records:
+            result = pd.DataFrame(records)
+            _column_resize_hint()
+            st.dataframe(
+                result,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "CMP": st.column_config.NumberColumn("CMP", format="%.2f"),
+                    "RSI": st.column_config.NumberColumn("RSI", format="%.1f"),
+                    "EMA9": st.column_config.NumberColumn("EMA9", format="%.2f"),
+                    "VWAP": st.column_config.NumberColumn("VWAP", format="%.2f"),
+                    "Volume": st.column_config.NumberColumn("Volume", format="%d"),
+                    "Volume / Avg": st.column_config.NumberColumn("Volume / Avg", format="%.2fx"),
+                    "ATR %": st.column_config.NumberColumn("ATR %", format="%.2f"),
+                },
+            )
+        else:
+            st.info("ఈ timeframeలో ప్రస్తుతం కొత్త SMA20/SMA50 crossover signal లేదు.")
+
 
 elif page == "Page 2 — Pre-Breakout Ranking":
     st.title("URK Page 2 — Pre-Breakout / High-Quality BUY Ranking")
