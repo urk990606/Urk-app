@@ -260,7 +260,7 @@ def scan_cached(index_name: str, tf: str, atr_min_pct: float, volume_multiplier:
 # -------------------- PAGE 1: SMA 20 / SMA 50 CROSSOVER SCANNER --------------------
 @st.cache_data(ttl=50, show_spinner=False)
 def scan_sma_crossover(index_name: str, tf: str):
-    """Find bullish/bearish SMA20-SMA50 crosses on the latest completed candle."""
+    """Find SMA20/SMA50 crosses and display timeframe-matched indicators."""
     interval, period, rule = TIMEFRAMES[tf]
     symbols = load_symbols(index_name)
     results, received = [], 0
@@ -281,44 +281,82 @@ def scan_sma_crossover(index_name: str, tf: str):
                 frame = frame.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
                 if rule:
                     frame = resample_ohlcv(frame, rule)
-                # Ignore the currently-forming candle; evaluate only completed candles.
-                if len(frame) < 55:
+                if len(frame) < 60:
                     continue
+
+                # Evaluate only completed candles.
                 completed = add_indicators(frame.iloc[:-1].copy())
                 if len(completed) < 51:
                     continue
                 now, prev = completed.iloc[-1], completed.iloc[-2]
-                required = [now.Close, now.ma20, now.ma50, now.ema9, now.vwap,
-                            now.rsi, now.atr_pct, now.Volume, now.vol_avg,
-                            prev.ma20, prev.ma50]
+                required = [now.Close, now.ma20, now.ma50, now.rsi, now.atr,
+                            now.Volume, prev.ma20, prev.ma50]
                 if any(pd.isna(value) for value in required):
                     continue
 
                 received += 1
                 signal = None
                 if prev.ma20 <= prev.ma50 and now.ma20 > now.ma50:
-                    signal = "BUY"
+                    signal = "BULLISH"
                 elif prev.ma20 >= prev.ma50 and now.ma20 < now.ma50:
-                    signal = "SELL"
-                if signal:
-                    results.append({
-                        "Symbol": ticker.replace(".NS", ""),
-                        "Signal": signal,
-                        "CMP": round(float(now.Close), 2),
-                        "RSI": round(float(now.rsi), 1),
-                        "EMA9": round(float(now.ema9), 2),
-                        "VWAP": round(float(now.vwap), 2),
-                        "Volume": int(now.Volume),
-                        "Volume / Avg": round(float(now.Volume / now.vol_avg), 2)
-                            if now.vol_avg and now.vol_avg > 0 else None,
-                        "ATR %": round(float(now.atr_pct), 2),
-                    })
+                    signal = "BEARISH"
+                if not signal:
+                    continue
+
+                # Supertrend (ATR 10, multiplier 3) on the selected timeframe.
+                st_period = 10
+                high, low, close = completed["High"], completed["Low"], completed["Close"]
+                tr = pd.concat([
+                    high - low,
+                    (high - close.shift()).abs(),
+                    (low - close.shift()).abs()
+                ], axis=1).max(axis=1)
+                st_atr = tr.ewm(alpha=1 / st_period, adjust=False).mean()
+                hl2 = (high + low) / 2
+                upper = hl2 + 3.0 * st_atr
+                lower = hl2 - 3.0 * st_atr
+                final_upper = upper.copy()
+                final_lower = lower.copy()
+                for j in range(1, len(completed)):
+                    if close.iloc[j-1] <= final_upper.iloc[j-1]:
+                        final_upper.iloc[j] = min(upper.iloc[j], final_upper.iloc[j-1])
+                    if close.iloc[j-1] >= final_lower.iloc[j-1]:
+                        final_lower.iloc[j] = max(lower.iloc[j], final_lower.iloc[j-1])
+                trend_up = close.iloc[-1] >= final_lower.iloc[-1]
+                supertrend = "Bullish" if trend_up else "Bearish"
+
+                # ORB: first completed candle of the current trading day for the
+                # selected timeframe. HIGH/LOW means price has closed beyond its range.
+                dates = pd.Index(completed.index.date)
+                today_mask = dates == dates[-1]
+                today = completed.loc[today_mask]
+                if today.empty:
+                    orb_state = "WAIT"
+                else:
+                    orb_high = float(today["High"].iloc[0])
+                    orb_low = float(today["Low"].iloc[0])
+                    last_close = float(now.Close)
+                    if last_close > orb_high:
+                        orb_state = "HIGH"
+                    elif last_close < orb_low:
+                        orb_state = "LOW"
+                    else:
+                        orb_state = "WAIT"
+
+                results.append({
+                    "Symbol": ticker.replace(".NS", ""),
+                    "Signal": signal,
+                    "Volume": int(now.Volume),
+                    "RSI": round(float(now.rsi), 1),
+                    "Supertrend": supertrend,
+                    "ORB": orb_state,
+                    "ATR": round(float(now.atr), 2),
+                })
             except Exception:
                 continue
 
-    results.sort(key=lambda row: (row["Signal"] != "BUY", row["Symbol"]))
+    results.sort(key=lambda row: (row["Signal"] != "BULLISH", row["Symbol"]))
     return results, received, len(symbols)
-
 
 
 
@@ -1120,7 +1158,7 @@ st.set_page_config(page_title="URK BUY + Breakout Scanner", layout="wide")
 st.title("URK Scanner")
 page = st.radio(
     "Select Scanner Page",
-    ["Page 1 — URK BUY Scanner", "Page 2 — Pre-Breakout Ranking", "Page 3 — Options Breakout", "Page 4 — BTST Scanner", "Page 5 — BTST Backtest"],
+    ["Page 1 — SMA 20/50 Crossover", "Page 2 — Pre-Breakout Ranking", "Page 3 — Options Breakout", "Page 4 — BTST Scanner", "Page 5 — BTST Backtest"],
     horizontal=True, key="scanner_page"
 )
 
@@ -1129,121 +1167,95 @@ def _column_resize_hint():
     st.caption("Column width: drag the right edge of any column heading left or right to adjust it manually.")
 
 
-if page == "Page 1 — URK BUY Scanner":
-    st.title("BUY Scanner (Momentum + Reversal)")
-    strategy = st.radio("Strategy", list(STRATEGIES), horizontal=True)
-    c1, c2 = st.columns(2)
-    index_name = c1.selectbox("Index", ["Nifty 50", "Nifty 100", "Nifty 200"], index=2)
-    tfs = c2.multiselect("Timeframes", list(TIMEFRAMES), default=["5m"])
-    if st.checkbox("Auto refresh every 3 min", value=True):
-        st_autorefresh(interval=180000, key="auto_refresh")
-    if st.button("Scan now"):
-        scan_cached.clear()
-
-    st.subheader("ATR Volatility Filter")
-    atr_choice = st.selectbox(
-        "Minimum ATR (14) as % of stock price", ["0.25%", "0.40%", "0.50%"],
-        index=0, help="Higher values select stocks with greater recent movement."
+if page == "Page 1 — SMA 20/50 Crossover":
+    st.markdown(
+        """
+        <div style="background:linear-gradient(110deg,#07152f,#020817);padding:18px 22px;border:1px solid #1769aa;border-radius:18px;margin-bottom:12px;">
+          <div style="font-size:34px;font-weight:800;color:#ffe600;">URK Scanner — Page 1</div>
+          <div style="font-size:25px;font-weight:700;color:#55e6f2;">SMA 20 / SMA 50 Crossover Scanner</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
-    atr_min_pct = float(atr_choice.replace("%", ""))
-    volume_choice = st.selectbox(
-        "Volume spike threshold", ["1.5x average volume", "2x average volume"], index=0
+    c1, c2 = st.columns([1, 2])
+    cross_index_name = c1.selectbox(
+        "Index", ["Nifty 50", "Nifty 100", "Nifty 200"], index=2,
+        key="p1_cross_index"
     )
-    volume_multiplier = 1.5 if volume_choice.startswith("1.5x") else 2.0
-    st.subheader("Conditions (tick the ones you want)")
-    selected = []
-    cols = st.columns(2)
-    for i, (key, label) in enumerate(LABELS.items()):
-        if cols[i % 2].checkbox(label, value=key in STRATEGIES[strategy],
-                                key=f"c_{strategy}_{key}"):
-            selected.append(key)
-    for tf in tfs:
-        st.markdown(f"### {tf} candles")
-        with st.spinner(f"Scanning {tf}..."):
-            rows, ok, total = scan_cached(index_name, tf, atr_min_pct, volume_multiplier)
-        st.caption(f"yfinance data (about 15 min delayed). Received {ok} of {total} stocks.")
-        if ok == 0:
-            st.error("No data received. Check internet/yfinance or the NSE list download.")
-            continue
-        df = pd.DataFrame(rows)
-        mask = df[selected].all(axis=1) if selected else pd.Series(True, index=df.index)
-        hits = df[mask]
-        if hits.empty:
-            st.info("No stock matches. Untick one or two conditions.")
-            continue
-        show = hits[["Symbol"]].copy()
-        show["Conditions passed"] = hits[selected].sum(axis=1) if selected else 0
-        news_by_symbol = {}
-        with st.spinner("Loading latest 7-day company news for BUY candidates..."):
-            for symbol in show["Symbol"].tolist():
-                news_by_symbol[symbol] = fetch_company_news(symbol + ".NS")
-        show["Top News (7 Days)"] = show["Symbol"].map(
-            lambda symbol: f'{news_by_symbol[symbol][0]["category"]}: {news_by_symbol[symbol][0]["title"]}'
-            if news_by_symbol.get(symbol) else "No Recent News"
-        )
-        show = show.sort_values("Conditions passed", ascending=False)
-        _column_resize_hint()
-        st.dataframe(show, use_container_width=True, hide_index=True)
-        st.subheader("Top Company News & Corporate Actions — Last 7 Days")
-        st.caption("Up to 3 unique recent headlines per stock, newest first.")
-        for symbol in show["Symbol"].tolist():
-            items = news_by_symbol.get(symbol, [])
-            with st.expander(f"{symbol} — Top {len(items)} news item(s)"):
-                if not items:
-                    st.info("No Recent News found in the last 7 days.")
-                else:
-                    for item in items:
-                        st.markdown(
-                            f'**{item["category"]} · {item["date"]}**  \n'
-                            f'[{item["title"]}]({item["link"]})  \n'
-                            f'<small>Source: {item["source"]}</small>',
-                            unsafe_allow_html=True,
-                        )
-
-    st.divider()
-    st.title("SMA 20 / SMA 50 Crossover Scanner")
-    st.subheader("SMA 20 / SMA 50 Crossover Signals")
-    st.caption("Signal is generated only when SMA20 crosses SMA50 on a completed candle. Other values are display-only.")
-
-    c1, c2 = st.columns(2)
-    cross_index_name = c1.selectbox("Index", ["Nifty 50", "Nifty 100", "Nifty 200"], index=2, key="p1_cross_index")
-    cross_tfs = c2.multiselect("Timeframes", list(TIMEFRAMES), default=["5m"], key="p1_cross_timeframes")
-
+    cross_tf = c2.selectbox(
+        "Timeframe", list(TIMEFRAMES), index=list(TIMEFRAMES).index("5m"),
+        key="p1_cross_timeframe"
+    )
+    st.markdown(
+        """
+        <div style="background:#031326;border:1px solid #2876a8;border-radius:12px;padding:12px 16px;margin:8px 0 14px 0;">
+          <span style="color:#00e640;font-weight:800;font-size:20px;">● Live Scan — 1 Min Refresh</span>
+          <span style="float:right;color:#ffffff;font-weight:700;">SMA 20 / 50 Crossover → Signal</span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
     if st.checkbox("Auto refresh every 1 min", value=True, key="p1_cross_auto"):
         st_autorefresh(interval=60000, key="p1_cross_refresh")
-
     if st.button("Scan Page 1 now", key="p1_cross_scan"):
         scan_sma_crossover.clear()
 
-    st.info("BUY = SMA20 crosses above SMA50. SELL = SMA20 crosses below SMA50. No other indicator is used to create the signal.")
+    st.caption(
+        f"All indicators use the selected {cross_tf} timeframe. "
+        "Signal is generated only when SMA20 crosses SMA50 on a completed candle."
+    )
+    st.subheader("SMA 20 / SMA 50 Crossover Signals")
+    with st.spinner(f"Scanning NIFTY stocks on {cross_tf}..."):
+        records, received, total = scan_sma_crossover(cross_index_name, cross_tf)
+    st.caption(f"Yahoo Finance intraday data may be delayed · usable stocks: {received}/{total}")
 
-    if not cross_tfs:
-        st.warning("Select at least one timeframe.")
-    for cross_tf in cross_tfs:
-        st.markdown(f"### {cross_tf} candles")
-        with st.spinner(f"Checking SMA20/SMA50 crossover on {tf}..."):
-            records, received, total = scan_sma_crossover(cross_index_name, cross_tf)
-        st.caption(f"Yahoo Finance intraday data (may be delayed) · usable stocks: {received}/{total}")
-        if records:
-            result = pd.DataFrame(records)
-            _column_resize_hint()
-            st.dataframe(
-                result,
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "CMP": st.column_config.NumberColumn("CMP", format="%.2f"),
-                    "RSI": st.column_config.NumberColumn("RSI", format="%.1f"),
-                    "EMA9": st.column_config.NumberColumn("EMA9", format="%.2f"),
-                    "VWAP": st.column_config.NumberColumn("VWAP", format="%.2f"),
-                    "Volume": st.column_config.NumberColumn("Volume", format="%d"),
-                    "Volume / Avg": st.column_config.NumberColumn("Volume / Avg", format="%.2fx"),
-                    "ATR %": st.column_config.NumberColumn("ATR %", format="%.2f"),
-                },
-            )
-        else:
-            st.info("ఈ timeframeలో ప్రస్తుతం కొత్త SMA20/SMA50 crossover signal లేదు.")
+    if records:
+        result = pd.DataFrame(records)
+        _column_resize_hint()
 
+        def _style_p1_cells(column):
+            styles = []
+            for value in column:
+                if column.name == "Signal":
+                    styles.append(
+                        "background-color:#00c853;color:#001b0a;font-weight:800;"
+                        if value == "BULLISH" else
+                        "background-color:#e31b23;color:#ffffff;font-weight:800;"
+                    )
+                elif column.name == "Supertrend":
+                    styles.append(
+                        "color:#00e640;font-weight:800;" if value == "Bullish"
+                        else "color:#ff3b30;font-weight:800;"
+                    )
+                elif column.name == "ORB":
+                    styles.append(
+                        "background-color:#00c853;color:#001b0a;font-weight:800;"
+                        if value == "HIGH" else
+                        "background-color:#e31b23;color:#ffffff;font-weight:800;"
+                        if value == "LOW" else
+                        "background-color:#ffffff;color:#111827;font-weight:800;"
+                    )
+                else:
+                    styles.append("color:#f8fafc;")
+            return styles
+
+        styled_result = result.style.apply(_style_p1_cells, axis=0)
+        st.dataframe(
+            styled_result,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Symbol": st.column_config.TextColumn("Symbol"),
+                "Signal": st.column_config.TextColumn("Signal"),
+                "Volume": st.column_config.NumberColumn(f"Volume ({cross_tf})", format="%d"),
+                "RSI": st.column_config.NumberColumn(f"RSI ({cross_tf})", format="%.1f"),
+                "Supertrend": st.column_config.TextColumn(f"Supertrend ({cross_tf})"),
+                "ORB": st.column_config.TextColumn(f"ORB ({cross_tf})"),
+                "ATR": st.column_config.NumberColumn(f"ATR ({cross_tf})", format="%.2f"),
+            },
+        )
+    else:
+        st.info("ఈ timeframeలో ప్రస్తుతం కొత్త SMA20/SMA50 crossover signal లేదు.")
 
 elif page == "Page 2 — Pre-Breakout Ranking":
     st.title("URK Page 2 — Pre-Breakout / High-Quality BUY Ranking")
