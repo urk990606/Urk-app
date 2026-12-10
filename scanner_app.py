@@ -384,6 +384,40 @@ def _orb_status(raw: pd.DataFrame, last_close: float) -> str:
         return "N/A"
 
 
+def _orb_status_5m(raw: pd.DataFrame, last_close: float) -> str:
+    """First NSE 5-minute candle (09:15–09:20) opening-range status."""
+    if raw is None or raw.empty:
+        return "N/A"
+    try:
+        now = datetime.now(IST)
+        if now.time() < datetime.strptime("09:20", "%H:%M").time():
+            return "WAIT FOR 09:20"
+        idx = pd.DatetimeIndex(raw.index)
+        if idx.tz is None:
+            idx = idx.tz_localize("UTC").tz_convert(IST)
+        else:
+            idx = idx.tz_convert(IST)
+        session = raw.copy()
+        session.index = idx
+        latest_day = idx[-1].date()
+        session = session[session.index.date == latest_day]
+        opening = session[(session.index.time >= datetime.strptime("09:15", "%H:%M").time()) &
+                          (session.index.time < datetime.strptime("09:20", "%H:%M").time())]
+        if opening.empty:
+            return "WAIT FOR 09:20"
+        orb_high = float(opening["High"].max())
+        orb_low = float(opening["Low"].min())
+        if last_close > orb_high:
+            return "5M BREAKOUT"
+        if last_close < orb_low:
+            return "5M BREAKDOWN"
+        if last_close >= orb_high * 0.995:
+            return "NEAR 5M HIGH"
+        return "WAIT"
+    except Exception:
+        return "N/A"
+
+
 def _market_bias(raw: pd.DataFrame) -> dict:
     """Indicators for completed candles only; shared by the two new scanners."""
     if raw is None or raw.empty or len(raw) < 80:
@@ -589,7 +623,7 @@ def _add_page2_volume_momentum(records: list[dict], tf: str) -> list[dict]:
 
 
 @st.cache_data(ttl=170, show_spinner=False)
-def scan_ranked_page(tf: str, volume_multiplier: float, atr_min_pct: float, page: int):
+def scan_ranked_page(tf: str, volume_multiplier: float, atr_min_pct: float, page: int, orb_5m: bool = False):
     interval, period = PREBREAKOUT_TIMEFRAMES[tf]
     symbols = load_symbols("Nifty 50")
     results, received = [], 0
@@ -619,6 +653,8 @@ def scan_ranked_page(tf: str, volume_multiplier: float, atr_min_pct: float, page
                           if page == 2 else
                           page3_options_signal(raw, _previous_close(day), volume_multiplier, atr_min_pct))
                 if signal:
+                    if page == 2 and orb_5m:
+                        signal["ORB"] = _orb_status_5m(raw, float(signal["CMP"]))
                     signal["Symbol"] = ticker.replace(".NS", "")
                     results.append(signal)
                 received += 1
@@ -627,6 +663,26 @@ def scan_ranked_page(tf: str, volume_multiplier: float, atr_min_pct: float, page
     results.sort(key=lambda x: (x["_rank"], x.get("Volume / Avg", 0), x["Quality Score"]),
                  reverse=True)
     return results, received, len(symbols)
+
+
+def _add_page4_volume_momentum(records: list[dict]) -> list[dict]:
+    """Page 4 VM compares the existing Volume / Avg ratio across Page 4 scans."""
+    previous = st.session_state.get("p4_vm_snapshots", {})
+    current, output = {}, []
+    for original in records:
+        row = dict(original)
+        symbol, ratio = row.get("Symbol", ""), row.get("Volume / Avg")
+        if symbol and ratio is not None and pd.notna(ratio):
+            ratio = float(ratio)
+            current[symbol] = ratio
+            old = previous.get(symbol)
+            row["VM"] = ("—" if old is None else "↑ Increasing" if ratio > float(old)
+                         else "↓ Decreasing" if ratio < float(old) else "→ Stable")
+        else:
+            row["VM"] = "—"
+        output.append(row)
+    st.session_state["p4_vm_snapshots"] = current
+    return output
 
 
 # -------------------- PAGE 2: PRE-BREAKOUT SCANNER --------------------
@@ -728,114 +784,135 @@ def scan_prebreakout(tf: str, volume_multiplier: float, atr_min_pct: float):
 
 
 # -------------------- PAGE 4: BTST SCANNER --------------------
-def btst_daily_signal(raw: pd.DataFrame, volume_multiplier: float = 1.5):
-    """Daily BTST setup using the latest available daily candle (may still be forming)."""
-    if raw is None or raw.empty or len(raw) < 65:
-        return {}
+def _btst_completed_daily(raw: pd.DataFrame) -> pd.DataFrame:
+    """Use only a completed NSE daily candle; never use today's forming candle."""
+    if raw is None or raw.empty:
+        return pd.DataFrame()
     d = raw.dropna(subset=["Open", "High", "Low", "Close", "Volume"]).copy()
-    if len(d) < 60:
+    now = datetime.now(IST)
+    if not d.empty:
+        last_date = pd.Timestamp(d.index[-1]).date()
+        # Keep today's candle only after the regular NSE session is safely over.
+        if last_date >= now.date() and now.time() < datetime.strptime("15:45", "%H:%M").time():
+            d = d.iloc[:-1]
+    return d
+
+
+def _btst_last_hour_metrics(intraday: pd.DataFrame, session_date):
+    """Summarise the final four 15-minute candles of the selected completed session."""
+    empty = {"Last Hour %": None, "Last Hour Green": None, "Last Hour Vol x": None,
+             "Last Hour Strong": False}
+    if intraday is None or intraday.empty:
+        return empty
+    x = intraday.dropna(subset=["Open", "High", "Low", "Close", "Volume"]).copy()
+    if x.empty:
+        return empty
+    try:
+        if getattr(x.index, "tz", None) is not None:
+            x.index = x.index.tz_convert(IST)
+        session = x[x.index.date == pd.Timestamp(session_date).date()].sort_index()
+        if len(session) < 4:
+            return empty
+        last4 = session.tail(4)
+        first_open = float(last4["Open"].iloc[0])
+        last_close = float(last4["Close"].iloc[-1])
+        if first_open <= 0:
+            return empty
+        last_hour_pct = (last_close / first_open - 1) * 100
+        green_count = int((last4["Close"] > last4["Open"]).sum())
+        target_vol = float(last4["Volume"].sum())
+        prior_hours = []
+        for day in sorted(set(x.index.date)):
+            if day >= pd.Timestamp(session_date).date():
+                continue
+            day_frame = x[x.index.date == day].sort_index()
+            if len(day_frame) >= 4:
+                prior_hours.append(float(day_frame.tail(4)["Volume"].sum()))
+        vol_x = target_vol / float(np.median(prior_hours)) if prior_hours and np.median(prior_hours) > 0 else None
+        strong = bool(last_hour_pct >= 0.25 and green_count >= 3 and (vol_x is None or vol_x >= 0.90))
+        return {"Last Hour %": round(last_hour_pct, 2), "Last Hour Green": f"{green_count}/4",
+                "Last Hour Vol x": round(vol_x, 2) if vol_x is not None else None,
+                "Last Hour Strong": strong}
+    except Exception:
+        return empty
+
+
+def btst_daily_signal(raw: pd.DataFrame, volume_multiplier: float = 1.5,
+                      intraday: pd.DataFrame = None):
+    """Rank prior-session candidates for next-session opening momentum."""
+    d = _btst_completed_daily(raw)
+    if len(d) < 65:
         return {}
-    # Do not drop the latest row: during NSE hours it represents today's developing session.
     ind = add_indicators(d)
     ind["ema21"] = ind["Close"].ewm(span=21, adjust=False).mean()
-    # MACD (12, 26, 9)
     ind["macd"] = ind["Close"].ewm(span=12, adjust=False).mean() - ind["Close"].ewm(span=26, adjust=False).mean()
     ind["macd_signal"] = ind["macd"].ewm(span=9, adjust=False).mean()
-    # Money Flow Index (14)
     typical = (ind["High"] + ind["Low"] + ind["Close"]) / 3
-    raw_flow = typical * ind["Volume"]
+    flow = typical * ind["Volume"]
     direction = typical.diff()
-    positive_flow = raw_flow.where(direction > 0, 0.0).rolling(14).sum()
-    negative_flow = raw_flow.where(direction < 0, 0.0).rolling(14).sum()
-    money_ratio = positive_flow / negative_flow.replace(0, np.nan)
-    ind["mfi"] = 100 - (100 / (1 + money_ratio))
-    ind.loc[(negative_flow == 0) & (positive_flow > 0), "mfi"] = 100.0
-    ind.loc[(positive_flow == 0) & (negative_flow > 0), "mfi"] = 0.0
+    pos = flow.where(direction > 0, 0.0).rolling(14).sum()
+    neg = flow.where(direction < 0, 0.0).rolling(14).sum()
+    ratio = pos / neg.replace(0, np.nan)
+    ind["mfi"] = 100 - 100 / (1 + ratio)
+    ind.loc[(neg == 0) & (pos > 0), "mfi"] = 100.0
     n, prev = ind.iloc[-1], ind.iloc[-2]
-    required = [n.Close, n.High, n.Low, n.Volume, n.ema9, n.ema21, n.ma20, n.ma50,
-                n.rsi, n.adx, n.pdi, n.mdi, n.vol_avg, n.prev_high20,
-                n.macd, n.macd_signal, n.mfi, prev.mfi, prev.macd,
-                prev.ema9, prev.ema21]
-    if any(pd.isna(x) for x in required) or n.vol_avg <= 0 or n.prev_high20 <= 0:
+    needed = [n.Close, n.High, n.Low, n.Volume, n.ema9, n.ema21, n.ma20, n.ma50,
+              n.rsi, n.adx, n.pdi, n.mdi, n.vol_avg, n.prev_high20, n.macd,
+              n.macd_signal, n.mfi, prev.Close, prev.ema9, prev.ema21]
+    if any(pd.isna(v) for v in needed) or n.vol_avg <= 0 or n.prev_high20 <= 0 or n.Low <= 0:
         return {}
 
-    mas = [float(n.ema9), float(n.ema21), float(n.ma20), float(n.ma50)]
-    ma_spread_pct = (max(mas) - min(mas)) / float(n.Close) * 100
-    ma_compressed = ma_spread_pct <= 2.5
-    ma_spread_series = (ind[["ema9", "ema21", "ma20", "ma50"]].max(axis=1) -
-                        ind[["ema9", "ema21", "ma20", "ma50"]].min(axis=1)) / ind["Close"] * 100
-    recent_compression = bool((ma_spread_series.iloc[-11:-1] <= 2.5).any())
-    ma_turning_up = (n.ema9 > prev.ema9 and n.ema21 > prev.ema21)
-    macd_bullish = n.macd > n.macd_signal
-    macd_improving = n.macd > prev.macd
-    mfi_rising = n.mfi > prev.mfi
-    base_high = float(d["High"].iloc[-11:-1].max())
-    base_low = float(d["Low"].iloc[-11:-1].min())
-    base_range_pct = (base_high - base_low) / base_low * 100 if base_low > 0 else 999
-    base_formed = base_range_pct <= 7.0
-    resistance = float(n.prev_high20)
-    distance_to_resistance = (resistance - float(n.Close)) / resistance * 100
+    close = float(n.Close)
+    high, low = float(n.High), float(n.Low)
+    candle_range = max(high - low, 1e-9)
+    close_strength = (close - low) / candle_range
+    daily_change = (close / float(prev.Close) - 1) * 100 if float(prev.Close) else 0.0
     volume_ratio = float(n.Volume / n.vol_avg)
-    close_strength = (float(n.Close) - float(n.Low)) / max(float(n.High) - float(n.Low), 1e-9)
-    daily_change = (float(n.Close) / float(prev.Close) - 1) * 100 if prev.Close else 0.0
+    resistance = float(n.prev_high20)
+    distance_to_resistance = (resistance - close) / resistance * 100
+    ma_bullish = bool(n.ema9 > n.ema21 and close > n.ema9)
+    trend_bullish = bool(n.ema21 > n.ma20 and n.ma20 > n.ma50)
+    macd_bullish = bool(n.macd > n.macd_signal and n.macd > prev.macd)
+    mfi_bullish = bool(n.mfi > 50)
+    last_hour = _btst_last_hour_metrics(intraday, d.index[-1])
 
-    # Circled chart pattern: four moving averages tighten together under/near price,
-    # the base contracts, and short averages begin curling upward toward resistance.
-    early_checks = {
-        "EMA9 / EMA21 / SMA20 / SMA50 compressed (≤2.5%)": ma_compressed,
-        "Base formation (last 10 sessions ≤7% range)": base_formed,
-        "EMA9 and EMA21 turning upward": ma_turning_up,
-        "Price above EMA9": n.Close > n.ema9,
-        "Near 20-day resistance (within 3%)": 0 <= distance_to_resistance <= 3.0,
-        "RSI 50–68": 50 <= n.rsi <= 68,
-        "Volume at least 1.0x average": volume_ratio >= 1.0,
-        "MACD bullish or improving": macd_bullish or macd_improving,
-        "MFI above 50 and rising": n.mfi > 50 and mfi_rising,
+    checks = {
+        "Positive daily change (≥0.5%)": daily_change >= 0.5,
+        "Strong close in top 30% of daily candle": close_strength >= 0.70,
+        "Close near day high (≤1.0% below)": (high - close) / close * 100 <= 1.0,
+        "Volume expansion": volume_ratio >= volume_multiplier,
+        "EMA9 above EMA21 and price above EMA9": ma_bullish,
+        "Bullish EMA21 / SMA20 / SMA50 trend": trend_bullish,
+        "RSI in momentum zone (55–75)": 55 <= n.rsi <= 75,
+        "ADX > 18 and +DI > -DI": n.adx > 18 and n.pdi > n.mdi,
+        "MACD bullish and improving": macd_bullish,
+        "MFI above 50": mfi_bullish,
+        "Near / above 20-day resistance (within 2.5%)": -1.0 <= distance_to_resistance <= 2.5,
+        "Final 60-min buying strength": bool(last_hour["Last Hour Strong"]),
     }
-    early_core = all(early_checks[k] for k in (
-        "EMA9 / EMA21 / SMA20 / SMA50 compressed (≤2.5%)",
-        "Base formation (last 10 sessions ≤7% range)",
-        "EMA9 and EMA21 turning upward",
-        "Near 20-day resistance (within 3%)"))
-
-    confirmed_checks = {
-        "Recent MA compression before bullish expansion": recent_compression,
-        "Close above previous 20-day resistance": n.Close > resistance,
-        f"Volume at least {volume_multiplier:.1f}x average": volume_ratio >= volume_multiplier,
-        "EMA9 > EMA21": n.ema9 > n.ema21,
-        "EMA21 > SMA20": n.ema21 > n.ma20,
-        "SMA20 > SMA50": n.ma20 > n.ma50,
-        "RSI 55–72": 55 <= n.rsi <= 72,
-        "MACD bullish": macd_bullish,
-        "MFI above 60 and rising": n.mfi > 60 and mfi_rising,
-        "ADX above 20 and +DI > -DI": n.adx > 20 and n.pdi > n.mdi,
-        "Strong daily close (top 30% of candle)": close_strength >= 0.70,
-    }
-    confirmed = all(confirmed_checks.values())
-    if confirmed:
-        category, checks, rank = "DARK GREEN — CONFIRMED BTST", confirmed_checks, 2
-    elif early_core and sum(early_checks.values()) >= 5:
-        category, checks, rank = "LIGHT GREEN — EARLY BTST (MA COMPRESSION)", early_checks, 1
-    else:
+    score = int(sum(checks.values()))
+    # Do not require every indicator: rank a broader, but quality-scored, candidate list.
+    if score < 5 or not (daily_change >= 0.25 or close_strength >= 0.78 or last_hour["Last Hour Strong"]):
         return {}
+    if score >= 9 and close_strength >= 0.70 and (ma_bullish or last_hour["Last Hour Strong"]):
+        category, rank = "A — STRONG NEXT-OPEN", 3
+    elif score >= 7:
+        category, rank = "B — MOMENTUM BTST", 2
+    else:
+        category, rank = "C — BREAKOUT WATCH", 1
 
     return {
-        "Symbol": "", "Category": category,
-        "CMP": round(float(n.Close), 2),
+        "Symbol": "", "Category": category, "CMP": round(close, 2),
+        "Daily Change %": round(daily_change, 2), "Volume / Avg": round(volume_ratio, 2),
+        "Close Strength %": round(close_strength * 100, 1),
+        "Last Hour %": last_hour["Last Hour %"], "Last Hour Green": last_hour["Last Hour Green"],
+        "Last Hour Vol x": last_hour["Last Hour Vol x"],
         "Resistance": round(resistance, 2),
-        "Distance to Resistance %": round(float(distance_to_resistance), 2),
-        "Daily Change %": round(float(daily_change), 2),
-        "Volume / Avg": round(volume_ratio, 2),
+        "Distance to Resistance %": round(distance_to_resistance, 2),
         "RSI": round(float(n.rsi), 1), "ADX": round(float(n.adx), 1),
-        "MACD": round(float(n.macd), 3), "MACD Signal": round(float(n.macd_signal), 3),
-        "MFI": round(float(n.mfi), 1),
-        "Recent Compression": "Yes" if recent_compression else "No",
-        "MA Compression %": round(float(ma_spread_pct), 2),
-        "Base Range %": round(float(base_range_pct), 2),
-        "Quality Score": int(sum(checks.values())),
-        "Conditions Passed": f"{sum(checks.values())}/{len(checks)}",
-        "Conditions": ", ".join(k for k, v in checks.items() if v),
-        "_rank": rank,
+        "MFI": round(float(n.mfi), 1), "MACD Bullish": "Yes" if macd_bullish else "No",
+        "Quality Score": score, "Conditions Passed": f"{score}/{len(checks)}",
+        "Conditions": ", ".join(k for k, v in checks.items() if v), "_rank": rank,
     }
 
 
@@ -848,35 +925,138 @@ def scan_btst(volume_multiplier: float):
         try:
             daily = yf.download(batch, interval="1d", period="1y", group_by="ticker",
                                 progress=False, auto_adjust=False, threads=True)
+            intraday = yf.download(batch, interval="15m", period="5d", group_by="ticker",
+                                   progress=False, auto_adjust=False, threads=True)
         except Exception:
             continue
         for ticker in batch:
             try:
-                frame = _extract_ticker_frame(daily, ticker, len(batch))
-                signal = btst_daily_signal(frame, volume_multiplier)
+                dframe = _extract_ticker_frame(daily, ticker, len(batch))
+                iframe = _extract_ticker_frame(intraday, ticker, len(batch))
+                signal = btst_daily_signal(dframe, volume_multiplier, iframe)
                 if signal:
                     signal["Symbol"] = ticker.replace(".NS", "")
                     results.append(signal)
-                if not frame.empty:
+                if not dframe.empty:
                     received += 1
             except Exception:
                 continue
-    # A symbol is assigned to exactly one tier: confirmed takes priority over early.
     unique = {}
     for row in results:
         old = unique.get(row["Symbol"])
         if old is None or row["_rank"] > old["_rank"]:
             unique[row["Symbol"]] = row
     results = list(unique.values())
-    results.sort(key=lambda x: (x["_rank"], x["Quality Score"], x["Volume / Avg"]), reverse=True)
+    results.sort(key=lambda x: (x["_rank"], x["Quality Score"], x["Daily Change %"], x["Volume / Avg"]), reverse=True)
     return results, received, len(symbols)
+
+
+# -------------------- PAGE 5: BTST HISTORICAL BACKTEST --------------------
+@st.cache_data(ttl=3600, show_spinner=False)
+def run_btst_backtest(months: int = 3, volume_multiplier: float = 1.5):
+    """
+    Historical daily-bar simulation of the existing Page 4 BTST A/B selection logic.
+    Signal is calculated after session close; entry is the next session open.
+    Exit/mark is the next session close. Daily high/low show the intraday excursion.
+    """
+    symbols = load_symbols("Nifty 50")
+    # One year gives the 65-session indicator warm-up plus the requested test window.
+    frames = {}
+    received = 0
+    for start in range(0, len(symbols), 20):
+        batch = symbols[start:start + 20]
+        try:
+            downloaded = yf.download(
+                batch, interval="1d", period="1y", group_by="ticker",
+                progress=False, auto_adjust=False, threads=True
+            )
+        except Exception:
+            continue
+        for ticker in batch:
+            try:
+                frame = _extract_ticker_frame(downloaded, ticker, len(batch))
+                frame = frame.dropna(subset=["Open", "High", "Low", "Close", "Volume"]).copy()
+                if len(frame) >= 70:
+                    frames[ticker] = frame
+                    received += 1
+            except Exception:
+                continue
+
+    if not frames:
+        return pd.DataFrame(), received, len(symbols)
+
+    # Calendar-date cutoff; keep a longer warm-up history before it.
+    latest_date = max(pd.Timestamp(f.index[-1]).date() for f in frames.values())
+    cutoff = (pd.Timestamp(latest_date) - pd.DateOffset(months=months)).date()
+    trades = []
+
+    for ticker, frame in frames.items():
+        frame = frame.sort_index()
+        dates = list(frame.index)
+        for i in range(65, len(frame) - 1):
+            signal_date = pd.Timestamp(dates[i]).date()
+            if signal_date < cutoff:
+                continue
+            history = frame.iloc[:i + 1].copy()
+            signal = btst_daily_signal(history, volume_multiplier, intraday=None)
+            if not signal or signal.get("Category", "").startswith("C —"):
+                continue
+            category = signal.get("Category", "")
+            if not (category.startswith("A —") or category.startswith("B —")):
+                continue
+
+            next_bar = frame.iloc[i + 1]
+            entry = float(next_bar["Open"])
+            if entry <= 0:
+                continue
+            next_close = float(next_bar["Close"])
+            next_high = float(next_bar["High"])
+            next_low = float(next_bar["Low"])
+            previous_close = float(frame.iloc[i]["Close"])
+            trades.append({
+                "Signal Date": signal_date.strftime("%Y-%m-%d"),
+                "Next Day": pd.Timestamp(dates[i + 1]).strftime("%Y-%m-%d"),
+                "Symbol": ticker.replace(".NS", ""),
+                "BTST Grade": "A" if category.startswith("A —") else "B",
+                "Quality Score": int(signal.get("Quality Score", 0)),
+                "Previous Close": round(previous_close, 2),
+                "Next Open (Entry)": round(entry, 2),
+                "Gap %": round((entry / previous_close - 1) * 100, 2) if previous_close else None,
+                "Next Day High": round(next_high, 2),
+                "Next Day Low": round(next_low, 2),
+                "Next Close (Exit)": round(next_close, 2),
+                "Open to High %": round((next_high / entry - 1) * 100, 2),
+                "Open to Low %": round((next_low / entry - 1) * 100, 2),
+                "Open to Close %": round((next_close / entry - 1) * 100, 2),
+            })
+
+    result = pd.DataFrame(trades)
+    if not result.empty:
+        result = result.sort_values(["Signal Date", "BTST Grade", "Quality Score"],
+                                    ascending=[False, True, False]).reset_index(drop=True)
+    return result, received, len(symbols)
+
+
+def show_btst_backtest_summary(trades: pd.DataFrame, grade: str):
+    subset = trades[trades["BTST Grade"] == grade].copy()
+    if subset.empty:
+        st.info(f"No {grade}-grade trades found in this historical period.")
+        return
+    returns = pd.to_numeric(subset["Open to Close %"], errors="coerce").dropna()
+    wins = int((returns > 0).sum())
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric(f"{grade} trades", len(subset))
+    c2.metric("Win rate", f"{wins / len(returns) * 100:.1f}%" if len(returns) else "N/A")
+    c3.metric("Average next-day return", f"{returns.mean():.2f}%" if len(returns) else "N/A")
+    c4.metric("Best / Worst", f"{returns.max():.2f}% / {returns.min():.2f}%" if len(returns) else "N/A")
+    st.dataframe(subset, use_container_width=True, hide_index=True)
 
 
 st.set_page_config(page_title="URK BUY + Breakout Scanner", layout="wide")
 st.title("URK Scanner")
 page = st.radio(
     "Select Scanner Page",
-    ["Page 1 — URK BUY Scanner", "Page 2 — Pre-Breakout Ranking", "Page 3 — Options Breakout", "Page 4 — BTST Scanner"],
+    ["Page 1 — URK BUY Scanner", "Page 2 — Pre-Breakout Ranking", "Page 3 — Options Breakout", "Page 4 — BTST Scanner", "Page 5 — BTST Backtest"],
     horizontal=True, key="scanner_page"
 )
 
@@ -1099,27 +1279,35 @@ elif page == "Page 3 — Options Breakout":
         st.warning("No CE/PE directional candidates passed the filters at this scan.")
 
 
-else:
-    st.title("URK Page 4 — BTST Scanner")
-    st.caption("NIFTY 50 · Daily candles · Yahoo Finance · latest daily candle may still be forming during market hours")
-    volume_choice = st.selectbox("Confirmed BTST minimum volume", ["1.5x", "2.0x"], index=1, key="p4_vol")
-    volume_multiplier = float(volume_choice.replace("x", ""))
-    if st.checkbox("Auto refresh every 5 min", value=True, key="p4_auto"):
-        st_autorefresh(interval=300000, key="p4_refresh")
+elif page == "Page 4 — BTST Scanner":
+    st.title("URK Page 4 — BTST 5-Minute Scanner")
+    st.caption("NIFTY 50 · Page 2 conditions · fixed 5-minute candles · first 5-minute ORB")
+    c1, c2 = st.columns(2)
+    vol = c1.selectbox("Minimum volume", ["1.5x", "2.0x"], index=0, key="p4_vol")
+    atr = c2.selectbox("Minimum ATR %", ["0.25", "0.40", "0.50"], index=0, key="p4_atr")
+    volume_multiplier = float(vol.replace("x", ""))
+    atr_min_pct = float(atr)
+    if st.checkbox("Auto refresh every 3 min", value=True, key="p4_auto"):
+        st_autorefresh(interval=180000, key="p4_refresh")
     if st.button("Scan Page 4 now", key="p4_scan"):
-        scan_btst.clear()
+        scan_ranked_page.clear()
     st.info(
-        "DARK GREEN: completed breakout above 20-day resistance, recent circled-style MA compression "
-        "followed by bullish expansion, selected volume, bullish MA stack, MACD, MFI, RSI/ADX and strong close. "
-        "LIGHT GREEN: EMA/SMA compression, 10-session base formation, upward MA turn, MACD improving "
-        "and MFI above 50 and rising near resistance. No Watch category. "
-        "A live daily candle can change before market close; these are screening setups, not guaranteed BTST outcomes."
+        "Page 4 uses the same Page 2 daily-change filter (+0.5% to +4.0%), VWAP, SMA20/SMA50, "
+        "EMA9/EMA21, RSI, ADX, +DI/-DI, MACD, ATR and volume conditions. The timeframe is fixed at 5 minutes. "
+        "ORB is calculated from the first completed 09:15–09:20 candle only. Page 2 itself is unchanged. "
+        "Signals are screening candidates, not guaranteed next-day gap-ups or profits."
     )
-    with st.spinner("Scanning NIFTY 50 daily charts for BTST setups..."):
-        records, received, total = scan_btst(volume_multiplier)
-    st.caption(f"Yahoo Finance daily data · usable data: {received}/{total}. Data may be delayed.")
+    with st.spinner("Scanning NIFTY 50 stocks using Page 2 conditions on 5-minute candles..."):
+        records, received, total = scan_ranked_page("5m", volume_multiplier, atr_min_pct, 2, orb_5m=True)
+        records = _add_page4_volume_momentum(records)
+        # Keep the same Page 2 CE BUY confirmation and news columns.
+        ce_records, _, _ = scan_ranked_page("5m", volume_multiplier, atr_min_pct, 3)
+    st.caption(f"Yahoo Finance · fixed 5-minute timeframe · usable data: {received}/{total}. Data may be delayed.")
     if records:
         frame = pd.DataFrame(records)
+        ce_buy_symbols = {row.get("Symbol") for row in ce_records
+                          if row.get("Option Side") == "CE BUY" and row.get("Symbol")}
+        frame["CE BUY"] = frame["Symbol"].isin(ce_buy_symbols)
         news_cache = {}
         for symbol in frame["Symbol"].dropna().unique():
             articles = fetch_company_news(symbol + ".NS", days=1)
@@ -1130,27 +1318,85 @@ else:
         frame["News URL"] = frame["Symbol"].map(
             lambda symbol: news_cache[symbol]["link"] if news_cache.get(symbol) else ""
         )
-        for label in ["DARK GREEN — CONFIRMED BTST", "LIGHT GREEN — EARLY BTST (MA COMPRESSION)"]:
+        for label in ["CONFIRMED BREAKOUT — 100% conditions passed",
+                      "NEAR BREAKOUT — high probability setup",
+                      "PRE-BREAKOUT — watchlist",
+                      "EXTENDED — avoid late entry"]:
             subset = frame[frame["Category"] == label].copy()
-            if not subset.empty:
-                st.subheader(f"{label} · {len(subset)}")
-                _column_resize_hint()
-                st.dataframe(
-                    subset.drop(columns=["_rank", "Category"]),
-                    use_container_width=True, hide_index=True,
-                    column_config={
-                        "Volume / Avg": st.column_config.NumberColumn("Volume (x Avg)", format="%.2fx"),
-                        "CMP": st.column_config.NumberColumn("CMP", format="%.2f"),
-                        "Resistance": st.column_config.NumberColumn("Resistance", format="%.2f"),
-                        "MFI": st.column_config.NumberColumn("MFI", format="%.1f"),
-                        "MACD": st.column_config.NumberColumn("MACD", format="%.3f"),
-                        "MACD Signal": st.column_config.NumberColumn("MACD Signal", format="%.3f"),
-                        "News URL": st.column_config.LinkColumn("News link", display_text="Open"),
-                    }
-                )
+            if subset.empty:
+                continue
+            st.subheader(f"{label} · {len(subset)}")
+            display_cols = ["Symbol", "CMP", "Resistance", "Volume / Avg", "VM", "ORB", "Supertrend",
+                            "Daily Change %", "RSI", "ADX", "Quality Score", "Conditions Passed",
+                            "Conditions", "Latest News (1 Day)", "News URL"]
+            available_cols = [col for col in display_cols if col in subset.columns]
+            subset["Symbol"] = subset.apply(
+                lambda row: f"{row['Symbol']}  🟢 CE BUY" if row.get("CE BUY", False) else row["Symbol"], axis=1
+            )
+            styled = subset[available_cols].style.apply(
+                lambda row: ["color: #16a34a; font-weight: 700"
+                             if col == "Symbol" and pd.notna(row.get("Volume / Avg"))
+                             and float(row.get("Volume / Avg")) >= 3.0 else "" for col in row.index], axis=1
+            )
+            _column_resize_hint()
+            st.dataframe(styled, use_container_width=True, hide_index=True, column_config={
+                "Volume / Avg": st.column_config.NumberColumn("Volume (x Avg)", format="%.2fx"),
+                "RSI": st.column_config.NumberColumn("RSI", format="%.1f"),
+                "ADX": st.column_config.NumberColumn("ADX", format="%.1f"),
+                "CMP": st.column_config.NumberColumn("CMP", format="%.2f"),
+                "Resistance": st.column_config.NumberColumn("Resistance", format="%.2f"),
+                "News URL": st.column_config.LinkColumn("News link", display_text="Open"),
+            })
     else:
         st.warning(
-            f"No BTST stocks matched the two Page 4 categories. Usable daily data: {received}/{total}. "
-            "Only Dark Green confirmed and Light Green early MA-compression setups are displayed; "
-            "all other stocks are excluded."
+            f"No candidates passed the Page 2 conditions on 5-minute data. Usable data: {received}/{total}. "
+            "Try again during NSE market hours."
         )
+
+
+elif page == "Page 5 — BTST Backtest":
+    st.title("URK Page 5 — BTST A/B Historical Backtest")
+    st.caption("NIFTY 50 · Yahoo Finance daily candles · signal after close, entry at next trading day's open")
+    c1, c2 = st.columns(2)
+    months = c1.selectbox("Backtest period", [3, 6], index=0, format_func=lambda x: f"Last {x} months",
+                          key="p5_months")
+    vol = c2.selectbox("Minimum volume", ["1.5x", "2.0x"], index=0, key="p5_vol")
+    volume_multiplier = float(vol.replace("x", ""))
+    st.warning(
+        "Important: this is a historical simulation, not a live recommendation. "
+        "It reuses Page 4's daily BTST A/B signal conditions. Because this test uses daily Yahoo Finance candles, "
+        "it cannot verify the first 15-minute high or the final-hour intraday condition. "
+        "Brokerage, taxes, slippage and gaps during execution are not included."
+    )
+    if st.button("Run Page 5 Backtest", key="p5_run"):
+        run_btst_backtest.clear()
+        st.session_state["p5_backtest_run"] = True
+    if st.session_state.get("p5_backtest_run", False):
+        with st.spinner("Downloading NIFTY 50 historical data and testing BTST A/B..."):
+            btst_trades, received, total = run_btst_backtest(months, volume_multiplier)
+        st.caption(f"Yahoo Finance daily data · usable stocks: {received}/{total} · period: {months} months")
+        if btst_trades.empty:
+            st.warning("No A/B trades were found, or Yahoo Finance returned insufficient data. Try again later.")
+        else:
+            st.subheader("A — STRONG NEXT-OPEN")
+            show_btst_backtest_summary(btst_trades, "A")
+            st.subheader("B — MOMENTUM BTST")
+            show_btst_backtest_summary(btst_trades, "B")
+            st.subheader("Combined A + B")
+            combined_returns = pd.to_numeric(btst_trades["Open to Close %"], errors="coerce").dropna()
+            if len(combined_returns):
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Total A+B trades", len(btst_trades))
+                m2.metric("Combined win rate", f"{(combined_returns > 0).mean() * 100:.1f}%")
+                m3.metric("Combined average return", f"{combined_returns.mean():.2f}%")
+            st.download_button(
+                "Download all A+B trades (CSV)",
+                data=btst_trades.to_csv(index=False).encode("utf-8"),
+                file_name="URK_BTST_AB_Backtest.csv",
+                mime="text/csv",
+                key="p5_download"
+            )
+            st.caption(
+                "Interpretation: Open to Close % is the simulated next-session return from next day's open to close. "
+                "Open to High/Low % show the day's range from the entry price; they are not booked profits/losses."
+            )
