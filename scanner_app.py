@@ -117,7 +117,8 @@ STRATEGIES = {
 BASE = "https://nsearchives.nseindia.com/content/indices/"
 FILES = {"Nifty 50": "ind_nifty50list.csv",
          "Nifty 100": "ind_nifty100list.csv",
-         "Nifty 200": "ind_nifty200list.csv"}
+         "Nifty 200": "ind_nifty200list.csv",
+         "Nifty 500": "ind_nifty500list.csv"}
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 
@@ -1053,112 +1054,11 @@ def scan_btst(volume_multiplier: float):
     return results, received, len(symbols)
 
 
-# -------------------- PAGE 5: BTST HISTORICAL BACKTEST --------------------
-@st.cache_data(ttl=3600, show_spinner=False)
-def run_btst_backtest(months: int = 3, volume_multiplier: float = 1.5):
-    """
-    Historical daily-bar simulation of the existing Page 4 BTST A/B selection logic.
-    Signal is calculated after session close; entry is the next session open.
-    Exit/mark is the next session close. Daily high/low show the intraday excursion.
-    """
-    symbols = load_symbols("Nifty 50")
-    # One year gives the 65-session indicator warm-up plus the requested test window.
-    frames = {}
-    received = 0
-    for start in range(0, len(symbols), 20):
-        batch = symbols[start:start + 20]
-        try:
-            downloaded = yf.download(
-                batch, interval="1d", period="1y", group_by="ticker",
-                progress=False, auto_adjust=False, threads=True
-            )
-        except Exception:
-            continue
-        for ticker in batch:
-            try:
-                frame = _extract_ticker_frame(downloaded, ticker, len(batch))
-                frame = frame.dropna(subset=["Open", "High", "Low", "Close", "Volume"]).copy()
-                if len(frame) >= 70:
-                    frames[ticker] = frame
-                    received += 1
-            except Exception:
-                continue
-
-    if not frames:
-        return pd.DataFrame(), received, len(symbols)
-
-    # Calendar-date cutoff; keep a longer warm-up history before it.
-    latest_date = max(pd.Timestamp(f.index[-1]).date() for f in frames.values())
-    cutoff = (pd.Timestamp(latest_date) - pd.DateOffset(months=months)).date()
-    trades = []
-
-    for ticker, frame in frames.items():
-        frame = frame.sort_index()
-        dates = list(frame.index)
-        for i in range(65, len(frame) - 1):
-            signal_date = pd.Timestamp(dates[i]).date()
-            if signal_date < cutoff:
-                continue
-            history = frame.iloc[:i + 1].copy()
-            signal = btst_daily_signal(history, volume_multiplier, intraday=None)
-            if not signal or signal.get("Category", "").startswith("C —"):
-                continue
-            category = signal.get("Category", "")
-            if not (category.startswith("A —") or category.startswith("B —")):
-                continue
-
-            next_bar = frame.iloc[i + 1]
-            entry = float(next_bar["Open"])
-            if entry <= 0:
-                continue
-            next_close = float(next_bar["Close"])
-            next_high = float(next_bar["High"])
-            next_low = float(next_bar["Low"])
-            previous_close = float(frame.iloc[i]["Close"])
-            trades.append({
-                "Signal Date": signal_date.strftime("%Y-%m-%d"),
-                "Next Day": pd.Timestamp(dates[i + 1]).strftime("%Y-%m-%d"),
-                "Symbol": ticker.replace(".NS", ""),
-                "BTST Grade": "A" if category.startswith("A —") else "B",
-                "Quality Score": int(signal.get("Quality Score", 0)),
-                "Previous Close": round(previous_close, 2),
-                "Next Open (Entry)": round(entry, 2),
-                "Gap %": round((entry / previous_close - 1) * 100, 2) if previous_close else None,
-                "Next Day High": round(next_high, 2),
-                "Next Day Low": round(next_low, 2),
-                "Next Close (Exit)": round(next_close, 2),
-                "Open to High %": round((next_high / entry - 1) * 100, 2),
-                "Open to Low %": round((next_low / entry - 1) * 100, 2),
-                "Open to Close %": round((next_close / entry - 1) * 100, 2),
-            })
-
-    result = pd.DataFrame(trades)
-    if not result.empty:
-        result = result.sort_values(["Signal Date", "BTST Grade", "Quality Score"],
-                                    ascending=[False, True, False]).reset_index(drop=True)
-    return result, received, len(symbols)
-
-
-def show_btst_backtest_summary(trades: pd.DataFrame, grade: str):
-    subset = trades[trades["BTST Grade"] == grade].copy()
-    if subset.empty:
-        st.info(f"No {grade}-grade trades found in this historical period.")
-        return
-    returns = pd.to_numeric(subset["Open to Close %"], errors="coerce").dropna()
-    wins = int((returns > 0).sum())
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric(f"{grade} trades", len(subset))
-    c2.metric("Win rate", f"{wins / len(returns) * 100:.1f}%" if len(returns) else "N/A")
-    c3.metric("Average next-day return", f"{returns.mean():.2f}%" if len(returns) else "N/A")
-    c4.metric("Best / Worst", f"{returns.max():.2f}% / {returns.min():.2f}%" if len(returns) else "N/A")
-    st.dataframe(subset, use_container_width=True, hide_index=True)
-
-
 st.set_page_config(page_title="URK BUY + Breakout Scanner", layout="wide")
 st.title("URK Scanner")
 page = st.radio(
     "Select Scanner Page",
-    ["Page 1 — SMA 20/50 Crossover", "Page 2 — Pre-Breakout Ranking", "Page 3 — Options Breakout", "Page 4 — BTST Scanner", "Page 5 — BTST Backtest"],
+    ["Page 1 — SMA 20/50 Crossover", "Page 2 — Pre-Breakout Ranking", "Page 3 — Options Breakout", "Page 4 — BTST Scanner"],
     horizontal=True, key="scanner_page"
 )
 
@@ -1179,8 +1079,8 @@ if page == "Page 1 — SMA 20/50 Crossover":
     )
     c1, c2 = st.columns([1, 2])
     cross_index_name = c1.selectbox(
-        "Index", ["Nifty 50", "Nifty 100", "Nifty 200"], index=2,
-        key="p1_cross_index"
+        "Market universe (all sectors)", ["Nifty 50", "Nifty 100", "Nifty 200", "Nifty 500"],
+        index=3, key="p1_cross_index"
     )
     cross_tf = c2.selectbox(
         "Timeframe", list(TIMEFRAMES), index=list(TIMEFRAMES).index("5m"),
@@ -1201,16 +1101,16 @@ if page == "Page 1 — SMA 20/50 Crossover":
         scan_sma_crossover.clear()
 
     st.caption(
-        f"All indicators use the selected {cross_tf} timeframe. "
-        "Signal is generated only when SMA20 crosses SMA50 on a completed candle."
+        f"Universe: {cross_index_name} (stocks across sectors) · timeframe: {cross_tf}. "
+        "Signal uses completed candles only. Volume (x Avg) = latest completed candle volume "
+        "divided by its 20-candle average volume."
     )
-    st.subheader("SMA 20 / SMA 50 Crossover Signals")
-    with st.spinner(f"Scanning NIFTY stocks on {cross_tf}..."):
+    with st.spinner(f"Scanning {cross_index_name} stocks on {cross_tf}..."):
         records, received, total = scan_sma_crossover(cross_index_name, cross_tf)
     st.caption(f"Yahoo Finance intraday data may be delayed · usable stocks: {received}/{total}")
 
     if records:
-        # VM compares the Volume (x Avg) ratio with the previous scan for this timeframe.
+        # Keep the previous-scan volume momentum comparison for the full crossover list.
         vm_snapshots = st.session_state.get("p1_vm_snapshots", {})
         previous_vm = vm_snapshots.get(cross_tf, {})
         current_vm = {}
@@ -1235,7 +1135,8 @@ if page == "Page 1 — SMA 20/50 Crossover":
         st.session_state["p1_vm_snapshots"] = vm_snapshots
 
         result = pd.DataFrame(records)
-        _column_resize_hint()
+        display_cols = ["Symbol", "Signal", "Volume (x Avg)", "VM", "RSI",
+                        "Supertrend", "ORB", "ATR"]
 
         def _style_p1_cells(column):
             styles = []
@@ -1269,22 +1170,43 @@ if page == "Page 1 — SMA 20/50 Crossover":
                     styles.append("color:#f8fafc;")
             return styles
 
-        styled_result = result.style.apply(_style_p1_cells, axis=0)
-        st.dataframe(
-            styled_result,
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "Symbol": st.column_config.TextColumn("Symbol"),
-                "Signal": st.column_config.TextColumn("Signal"),
-                "Volume (x Avg)": st.column_config.NumberColumn(f"Volume (x Avg) ({cross_tf})", format="%.2fx"),
-                "VM": st.column_config.TextColumn("VM"),
-                "RSI": st.column_config.NumberColumn(f"RSI ({cross_tf})", format="%.1f"),
-                "Supertrend": st.column_config.TextColumn(f"Supertrend ({cross_tf})"),
-                "ORB": st.column_config.TextColumn(f"ORB ({cross_tf})"),
-                "ATR": st.column_config.NumberColumn(f"ATR ({cross_tf})", format="%.2f"),
-            },
+        def _show_p1_table(frame):
+            _column_resize_hint()
+            styled_frame = frame[display_cols].style.apply(_style_p1_cells, axis=0)
+            st.dataframe(
+                styled_frame,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Symbol": st.column_config.TextColumn("Symbol"),
+                    "Signal": st.column_config.TextColumn("Signal"),
+                    "Volume (x Avg)": st.column_config.NumberColumn(
+                        f"Volume (x Avg) ({cross_tf})", format="%.2fx"
+                    ),
+                    "VM": st.column_config.TextColumn("VM"),
+                    "RSI": st.column_config.NumberColumn(f"RSI ({cross_tf})", format="%.1f"),
+                    "Supertrend": st.column_config.TextColumn(f"Supertrend ({cross_tf})"),
+                    "ORB": st.column_config.TextColumn(f"ORB ({cross_tf})"),
+                    "ATR": st.column_config.NumberColumn(f"ATR ({cross_tf})", format="%.2f"),
+                },
+            )
+
+        st.subheader(f"All SMA 20 / SMA 50 Crossover Signals · {len(result)}")
+        _show_p1_table(result)
+
+        # A second table shows the same crossover rows/columns, filtered by >= 3.4x
+        # latest completed-candle volume relative to its rolling 20-candle average.
+        high_volume = result[
+            pd.to_numeric(result["Volume (x Avg)"], errors="coerce") >= 3.4
+        ].copy()
+        high_volume = high_volume.sort_values(
+            "Volume (x Avg)", ascending=False, na_position="last"
         )
+        st.subheader(f"High Volume Crossover — 3.4x or Above · {len(high_volume)}")
+        if not high_volume.empty:
+            _show_p1_table(high_volume)
+        else:
+            st.info("ఈ scan లో 3.4x లేదా అంతకంటే ఎక్కువ average-volume crossover stocks లేవు.")
     else:
         st.info("ఈ timeframeలో ప్రస్తుతం కొత్త SMA20/SMA50 crossover signal లేదు.")
 
@@ -1504,51 +1426,3 @@ elif page == "Page 4 — BTST Scanner":
             f"No candidates passed the Page 2 conditions on 5-minute data. Usable data: {received}/{total}. "
             "Try again during NSE market hours."
         )
-
-
-elif page == "Page 5 — BTST Backtest":
-    st.title("URK Page 5 — BTST A/B Historical Backtest")
-    st.caption("NIFTY 50 · Yahoo Finance daily candles · signal after close, entry at next trading day's open")
-    c1, c2 = st.columns(2)
-    months = c1.selectbox("Backtest period", [3, 6], index=0, format_func=lambda x: f"Last {x} months",
-                          key="p5_months")
-    vol = c2.selectbox("Minimum volume", ["1.5x", "2.0x"], index=0, key="p5_vol")
-    volume_multiplier = float(vol.replace("x", ""))
-    st.warning(
-        "Important: this is a historical simulation, not a live recommendation. "
-        "It reuses Page 4's daily BTST A/B signal conditions. Because this test uses daily Yahoo Finance candles, "
-        "it cannot verify the first 15-minute high or the final-hour intraday condition. "
-        "Brokerage, taxes, slippage and gaps during execution are not included."
-    )
-    if st.button("Run Page 5 Backtest", key="p5_run"):
-        run_btst_backtest.clear()
-        st.session_state["p5_backtest_run"] = True
-    if st.session_state.get("p5_backtest_run", False):
-        with st.spinner("Downloading NIFTY 50 historical data and testing BTST A/B..."):
-            btst_trades, received, total = run_btst_backtest(months, volume_multiplier)
-        st.caption(f"Yahoo Finance daily data · usable stocks: {received}/{total} · period: {months} months")
-        if btst_trades.empty:
-            st.warning("No A/B trades were found, or Yahoo Finance returned insufficient data. Try again later.")
-        else:
-            st.subheader("A — STRONG NEXT-OPEN")
-            show_btst_backtest_summary(btst_trades, "A")
-            st.subheader("B — MOMENTUM BTST")
-            show_btst_backtest_summary(btst_trades, "B")
-            st.subheader("Combined A + B")
-            combined_returns = pd.to_numeric(btst_trades["Open to Close %"], errors="coerce").dropna()
-            if len(combined_returns):
-                m1, m2, m3 = st.columns(3)
-                m1.metric("Total A+B trades", len(btst_trades))
-                m2.metric("Combined win rate", f"{(combined_returns > 0).mean() * 100:.1f}%")
-                m3.metric("Combined average return", f"{combined_returns.mean():.2f}%")
-            st.download_button(
-                "Download all A+B trades (CSV)",
-                data=btst_trades.to_csv(index=False).encode("utf-8"),
-                file_name="URK_BTST_AB_Backtest.csv",
-                mime="text/csv",
-                key="p5_download"
-            )
-            st.caption(
-                "Interpretation: Open to Close % is the simulated next-session return from next day's open to close. "
-                "Open to High/Low % show the day's range from the entry price; they are not booked profits/losses."
-            )
