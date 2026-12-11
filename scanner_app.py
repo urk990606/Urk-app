@@ -27,6 +27,15 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["ma20"] = c.rolling(20).mean()
     df["ma50"] = c.rolling(50).mean()
     df["ema9"] = c.ewm(span=9, adjust=False).mean()
+    # Weighted moving averages used by the Page 1 intersection scanner.
+    w20 = np.arange(1, 21, dtype=float)
+    w50 = np.arange(1, 51, dtype=float)
+    df["wma20"] = c.rolling(20).apply(
+        lambda values: float(np.dot(values, w20) / w20.sum()), raw=True
+    )
+    df["wma50"] = c.rolling(50).apply(
+        lambda values: float(np.dot(values, w50) / w50.sum()), raw=True
+    )
 
     tp = (h + l + c) / 3
     day = df.index.date
@@ -258,10 +267,10 @@ def scan_cached(index_name: str, tf: str, atr_min_pct: float, volume_multiplier:
     return scan(index_name, tf, atr_min_pct, volume_multiplier)
 
 
-# -------------------- PAGE 1: SMA 20 / SMA 50 CROSSOVER SCANNER --------------------
+# -------------------- PAGE 1: EMA 9 / WMA 20-50 INTERSECTION SCANNER --------------------
 @st.cache_data(ttl=50, show_spinner=False)
 def scan_sma_crossover(index_name: str, tf: str):
-    """Find SMA20/SMA50 crosses and display timeframe-matched indicators."""
+    """Find a rising EMA9 intersected from above by WMA20 or WMA50."""
     interval, period, rule = TIMEFRAMES[tf]
     symbols = load_symbols(index_name)
     results, received = [], 0
@@ -290,19 +299,24 @@ def scan_sma_crossover(index_name: str, tf: str):
                 if len(completed) < 51:
                     continue
                 now, prev = completed.iloc[-1], completed.iloc[-2]
-                required = [now.Close, now.ma20, now.ma50, now.rsi, now.atr,
-                            now.Volume, prev.ma20, prev.ma50]
+                required = [now.Close, now.ema9, now.wma20, now.wma50, now.rsi, now.atr,
+                            now.Volume, prev.ema9, prev.wma20, prev.wma50]
                 if any(pd.isna(value) for value in required):
                     continue
 
                 received += 1
-                signal = None
-                if prev.ma20 <= prev.ma50 and now.ma20 > now.ma50:
-                    signal = "BULLISH"
-                elif prev.ma20 >= prev.ma50 and now.ma20 < now.ma50:
-                    signal = "BEARISH"
-                if not signal:
+                # EMA9 must be rising. A WMA crosses it from above when the
+                # previous WMA value is above EMA9 and the latest completed
+                # candle closes with that WMA at/below EMA9. Either WMA is enough.
+                ema9_rising = float(now.ema9) > float(prev.ema9)
+                crossed = []
+                if float(prev.wma20) > float(prev.ema9) and float(now.wma20) <= float(now.ema9):
+                    crossed.append("WMA 20")
+                if float(prev.wma50) > float(prev.ema9) and float(now.wma50) <= float(now.ema9):
+                    crossed.append("WMA 50")
+                if not ema9_rising or not crossed:
                     continue
+                signal = "BULLISH"
 
                 # Supertrend (ATR 10, multiplier 3) on the selected timeframe.
                 st_period = 10
@@ -348,7 +362,11 @@ def scan_sma_crossover(index_name: str, tf: str):
                     "Symbol": ticker.replace(".NS", ""),
                     "Price": round(float(now.Close), 2),
                     "Signal": signal,
-                    "Volume (x Avg)": round(float(now.Volume / now.vol_avg), 2) if pd.notna(now.vol_avg) and float(now.vol_avg) > 0 else None,
+                    "Crossed MA": " + ".join(crossed),
+                    "Volume (x Avg)": round(float(now.Volume) / float(completed["Volume"].rolling(20).mean().iloc[-1]), 2)
+                        if pd.notna(now.Volume) and pd.notna(completed["Volume"].rolling(20).mean().iloc[-1])
+                        and float(completed["Volume"].rolling(20).mean().iloc[-1]) > 0 else 0.0,
+                    "Current Volume": int(now.Volume) if pd.notna(now.Volume) else 0,
                     "RSI": round(float(now.rsi), 1),
                     "Supertrend": supertrend,
                     "ORB": orb_state,
@@ -1059,7 +1077,7 @@ st.set_page_config(page_title="URK BUY + Breakout Scanner", layout="wide")
 st.title("URK Scanner")
 page = st.radio(
     "Select Scanner Page",
-    ["Page 1 — SMA 20/50 Crossover", "Page 2 — Pre-Breakout Ranking", "Page 3 — Options Breakout", "Page 4 — BTST Scanner"],
+    ["Page 1 — EMA9/WMA Intersection", "Page 2 — Pre-Breakout Ranking", "Page 3 — Options Breakout", "Page 4 — BTST Scanner"],
     horizontal=True, key="scanner_page"
 )
 
@@ -1068,12 +1086,12 @@ def _column_resize_hint():
     st.caption("Column width: drag the right edge of any column heading left or right to adjust it manually.")
 
 
-if page == "Page 1 — SMA 20/50 Crossover":
+if page == "Page 1 — EMA9/WMA Intersection":
     st.markdown(
         """
         <div style="background:linear-gradient(110deg,#07152f,#020817);padding:18px 22px;border:1px solid #1769aa;border-radius:18px;margin-bottom:12px;">
           <div style="font-size:34px;font-weight:800;color:#ffe600;">URK Scanner — Page 1</div>
-          <div style="font-size:25px;font-weight:700;color:#55e6f2;">SMA 20 / SMA 50 Crossover Scanner</div>
+          <div style="font-size:25px;font-weight:700;color:#55e6f2;">EMA 9 Rising + WMA 20 / WMA 50 Intersection</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -1084,14 +1102,14 @@ if page == "Page 1 — SMA 20/50 Crossover":
         index=3, key="p1_cross_index"
     )
     cross_tf = c2.selectbox(
-        "Timeframe", list(TIMEFRAMES), index=list(TIMEFRAMES).index("5m"),
+        "Timeframe", list(TIMEFRAMES), index=list(TIMEFRAMES).index("3m"),
         key="p1_cross_timeframe"
     )
     st.markdown(
         """
         <div style="background:#031326;border:1px solid #2876a8;border-radius:12px;padding:12px 16px;margin:8px 0 14px 0;">
           <span style="color:#00e640;font-weight:800;font-size:20px;">● Live Scan — 1 Min Refresh</span>
-          <span style="float:right;color:#ffffff;font-weight:700;">SMA 20 / 50 Crossover → Signal</span>
+          <span style="float:right;color:#ffffff;font-weight:700;">EMA 9 rising · WMA 20 OR WMA 50 crosses from above</span>
         </div>
         """,
         unsafe_allow_html=True,
@@ -1103,8 +1121,8 @@ if page == "Page 1 — SMA 20/50 Crossover":
 
     st.caption(
         f"Universe: {cross_index_name} (stocks across sectors) · timeframe: {cross_tf}. "
-        "Signal uses completed candles only. Volume (x Avg) = latest completed candle volume "
-        "divided by its 20-candle average volume."
+        "Signal: rising EMA 9 is intersected from above by WMA 20 or WMA 50 (OR condition). "
+        "Completed candles only. Volume (x Avg) is displayed for reference only; no average-volume filter is applied."
     )
     with st.spinner(f"Scanning {cross_index_name} stocks on {cross_tf}..."):
         records, received, total = scan_sma_crossover(cross_index_name, cross_tf)
@@ -1117,7 +1135,7 @@ if page == "Page 1 — SMA 20/50 Crossover":
         current_vm = {}
         for row in records:
             symbol = row.get("Symbol", "")
-            ratio = row.get("Volume (x Avg)")
+            ratio = row.get("Current Volume")
             if symbol and ratio is not None and pd.notna(ratio):
                 ratio = float(ratio)
                 current_vm[symbol] = ratio
@@ -1136,7 +1154,7 @@ if page == "Page 1 — SMA 20/50 Crossover":
         st.session_state["p1_vm_snapshots"] = vm_snapshots
 
         result = pd.DataFrame(records)
-        display_cols = ["Symbol", "Price", "Signal", "Volume (x Avg)", "VM", "RSI",
+        display_cols = ["Symbol", "Price", "Signal", "Crossed MA", "Volume (x Avg)", "VM", "RSI",
                         "Supertrend", "ORB", "ATR"]
 
         def _style_p1_cells(column):
@@ -1182,6 +1200,7 @@ if page == "Page 1 — SMA 20/50 Crossover":
                     "Symbol": st.column_config.TextColumn("Symbol"),
                     "Price": st.column_config.NumberColumn(f"Price ({cross_tf})", format="%.2f"),
                     "Signal": st.column_config.TextColumn("Signal"),
+                    "Crossed MA": st.column_config.TextColumn("Intersected MA"),
                     "Volume (x Avg)": st.column_config.NumberColumn(
                         f"Volume (x Avg) ({cross_tf})", format="%.2fx"
                     ),
@@ -1193,24 +1212,11 @@ if page == "Page 1 — SMA 20/50 Crossover":
                 },
             )
 
-        st.subheader(f"All SMA 20 / SMA 50 Crossover Signals · {len(result)}")
+        st.subheader(f"EMA 9 / WMA Intersection Signals · {len(result)}")
         _show_p1_table(result)
 
-        # A second table shows the same crossover rows/columns, filtered by >= 3.4x
-        # latest completed-candle volume relative to its rolling 20-candle average.
-        high_volume = result[
-            pd.to_numeric(result["Volume (x Avg)"], errors="coerce") >= 3.4
-        ].copy()
-        high_volume = high_volume.sort_values(
-            "Volume (x Avg)", ascending=False, na_position="last"
-        )
-        st.subheader(f"High Volume Crossover — 3.4x or Above · {len(high_volume)}")
-        if not high_volume.empty:
-            _show_p1_table(high_volume)
-        else:
-            st.info("ఈ scan లో 3.4x లేదా అంతకంటే ఎక్కువ average-volume crossover stocks లేవు.")
     else:
-        st.info("ఈ timeframeలో ప్రస్తుతం కొత్త SMA20/SMA50 crossover signal లేదు.")
+        st.info("ఈ timeframeలో EMA 9 rising + WMA 20/50 intersection signal ప్రస్తుతం లేదు.")
 
 elif page == "Page 2 — Pre-Breakout Ranking":
     st.title("URK Page 2 — Pre-Breakout / High-Quality BUY Ranking")
