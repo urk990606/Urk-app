@@ -346,6 +346,7 @@ def scan_sma_crossover(index_name: str, tf: str):
 
                 results.append({
                     "Symbol": ticker.replace(".NS", ""),
+                    "Price": round(float(now.Close), 2),
                     "Signal": signal,
                     "Volume (x Avg)": round(float(now.Volume / now.vol_avg), 2) if pd.notna(now.vol_avg) and float(now.vol_avg) > 0 else None,
                     "RSI": round(float(now.rsi), 1),
@@ -1135,7 +1136,7 @@ if page == "Page 1 — SMA 20/50 Crossover":
         st.session_state["p1_vm_snapshots"] = vm_snapshots
 
         result = pd.DataFrame(records)
-        display_cols = ["Symbol", "Signal", "Volume (x Avg)", "VM", "RSI",
+        display_cols = ["Symbol", "Price", "Signal", "Volume (x Avg)", "VM", "RSI",
                         "Supertrend", "ORB", "ATR"]
 
         def _style_p1_cells(column):
@@ -1179,6 +1180,7 @@ if page == "Page 1 — SMA 20/50 Crossover":
                 hide_index=True,
                 column_config={
                     "Symbol": st.column_config.TextColumn("Symbol"),
+                    "Price": st.column_config.NumberColumn(f"Price ({cross_tf})", format="%.2f"),
                     "Signal": st.column_config.TextColumn("Signal"),
                     "Volume (x Avg)": st.column_config.NumberColumn(
                         f"Volume (x Avg) ({cross_tf})", format="%.2fx"
